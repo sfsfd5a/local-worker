@@ -12,10 +12,17 @@
 
 ```bash
 node --check src/contracts.mjs
+node --check src/chunk.mjs
 node --check src/worker.mjs
 node --check src/orchestrator.mjs
+node --check src/calibrate.mjs
+node --check src/eval.mjs
 node --check src/setup-batch.mjs
 node test/contracts.test.mjs
+node test/chunk.test.mjs
+node test/calibrate.test.mjs
+node test/eval.test.mjs
+node test/mock-ollama.test.mjs
 ```
 
 如果改动涉及真实调用，再用 `tasks.example.jsonl` 跑一遍：
@@ -28,6 +35,8 @@ node src/orchestrator.mjs --tasks tasks.example.jsonl --out out-demo
 
 - 只使用 Node.js 标准库和 Ollama HTTP API；不要引入运行时依赖。
 - 新增校验逻辑优先放进 `src/contracts.mjs`，并补 `test/contracts.test.mjs`。
+- 切块相关改动必须补 `test/chunk.test.mjs`；涉及 HTTP 协议或超时，补 `test/mock-ollama.test.mjs`。
+- 语义抽检样本和期望值放在 `benchmarks/semantic/`，不要把它写成“自动语义验收”。
 - 错误要可分类：至少能区分 `context_overflow`、`timeout`、`json_invalid`、`input_missing`。
 - 不要把“语义质量”写成自动通过条件；结构校验和语义验收要分开。
 - 不要自动调用云端。补位必须是显式的外部动作。

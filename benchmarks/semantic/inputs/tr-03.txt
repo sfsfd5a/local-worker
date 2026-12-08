@@ -1,0 +1,1 @@
+A retry policy should distinguish retryable errors from permanent ones. A 400 context overflow will not fix itself, so retrying it only wastes time. Timeouts and 5xx responses may succeed on a second attempt, but the retry budget must be bounded to avoid a retry storm.

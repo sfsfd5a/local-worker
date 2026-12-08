@@ -34,7 +34,18 @@
 - 模板基座随模型变化（30 vs 68），不能只算正文；
 - 中英文 token 密度差约 3.5 倍。统一按 1.5 字/token 设闸门，会把英文任务误杀 3–4 倍，或者让中文任务超额放行。
 
-`estTokens()` 取上界：中文 0.75 tok/字，其他 0.22 tok/字符。故意高估，宁可切块，也不要吃 400。
+`estTokens()` 默认取上界：中文 0.75 tok/字，其他 0.22 tok/字符。故意高估，宁可切块，也不要吃 400。换机器或换模型后，`calibrate` 会用实测值覆盖这两个比例；上表是校准前的默认值。
+
+### 1.1 自动校准
+
+```bash
+node src/calibrate.mjs --model qwen2.5-coder:14b-16k
+node src/calibrate.mjs --model qwen2.5-coder:14b-16k --write
+```
+
+`calibrate` 用 `/api/show` 读上下文窗口，用两档同语言 prompt 的 `prompt_eval_count` 差算汉字/英文字符比例，用一次 64 token 生成算 tok/s，再用最短 prompt 的计数估计模板开销。不加 `--write` 只打印；加上后写入 `local-worker.config.json`，该文件被 `.gitignore` 忽略。
+
+实测 qwen2.5-coder:14b-16k：ctx 16384、模板开销 30、汉字 0.625 tok/字、英文 0.2222 tok/字符、42 tok/s。旧默认汉字 0.75 偏保守；校准后预检更紧，切块更少。
 
 ## 2. 超限时 Ollama 的真实行为
 
@@ -120,12 +131,14 @@ request (20958 tokens) exceeds the available context size (4096 tokens)
 | 改写成品长度 | 57–125 字；18 条低于 100 字，最短 57 字 |
 | `qualifier_risk` | 2/25 |
 
-> 2026-12-08 用该目录复跑：25/25、126 秒、108.9 tok/s。**`qualifier_risk` 本次实跑 4/25；历史多次运行在 2/25–4/25 之间波动，属启发式标记的采样噪声，不是回退。** 与上表差异来自模型热态、合并耗时和采样波动；成功率稳定，耗时和风险标记不要当常量。
+> 2026-12-08 用该目录复跑：25/25、126 秒、108.9 tok/s。**`qualifier_risk` 本次实跑 4/25；历史多次运行在 2/25–5/25 之间波动，属启发式标记的采样噪声，不是回退。** 与上表差异来自模型热态、合并耗时和采样波动；成功率稳定，耗时和风险标记不要当常量。
+>
+> 同日另两次复跑：25/25、142 秒、93.1 tok/s，`qualifier_risk` 5/25；切块修复后再跑 25/25、190 秒、69.9 tok/s，`qualifier_risk` 5/25，其中 `bs-002` 合并重试 2 次、单条 43 秒。多次运行的成功率一致，耗时 88–190 秒（约 2.2 倍），风险标记 2–5 条；这组数据更适合用来看波动范围，而不是挑一个最好看的数字。
 
 几个已知边界：
 
 - **长度合格不等于写得好**。150 字是硬上限，没有最低长度；单主题输入下成品偏短，语义质量仍要人工抽检。
-- **限定词仍可能丢失**。2/25 的残留包括把“应”改成“一定”（新增绝对词），以及丢掉“不一定”（hedge 丢失）。`qualifier_risk` 是启发式标记，不拦截输出。
+- **限定词仍可能丢失**。2–5/25 的残留包括把“应”改成“一定”（新增绝对词），以及丢掉“不一定”（hedge 丢失）。`qualifier_risk` 是启发式标记，不拦截输出。
 - **points 结构已校验，语义未校验**。points 必须是 2–5 条独立字符串、每项不超过 80 字，且不能包含 `','`、换行或嵌套 JSON；但校验不判断要点是否重复、遗漏，或与 summary 脱节。
 
 ## 8. 动态超时
@@ -139,22 +152,59 @@ clamp(ema × factor + 3000, floor, 600s)
 - `ema` 按 `model|kind` 维护；
 - 首任务基线为 `clamp(90s + num_predict×20ms, 120s, 180s)`；
 - `core = wall − load`，剥离冷加载；
-- `floor = min(60s, max(10s, num_predict×25ms))`，让下限跟随输出预算；
+- 有校准配置时，`floor = clamp((num_predict / tok_per_s) × 1000 × 1.5 + 3000, 10s, 60s)`，让下限跟随实测生成速度和输出预算；
+- 没有校准配置时，退回 `floor = min(60s, max(10s, num_predict×25ms))`；
 - 超时不重试：写 `code:"timeout"` 进补位队列。重试只对网络抖动有意义，对“模型就是慢”没有意义。
 
-参考值：1024 tok → 25.6s，900 tok（合并任务）→ 22.5s，review 1536 tok → 38.4s。
+参考值：未校准时 1024 tok → 25.6s，900 tok（合并任务）→ 22.5s，review 1536 tok → 38.4s。按 42 tok/s 校准时，1000 tok → 约 38.7s，900 tok → 约 35.1s。
 
-## 9. 复现建议
+## 9. 语义抽检（12 条）
+
+结构和 JSON 校验只能证明“跑完”。`benchmarks/semantic/` 用 12 条样本（6 改写、3 摘要、3 翻译）检查必须出现的事实、限定词和禁用表达：
+
+```bash
+node src/orchestrator.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic
+node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic
+```
+
+| 指标 | 值 |
+|---|---|
+| 任务完成 | 12/12 |
+| 自动评分通过 | 11/12 |
+| 平均事实覆盖 | 97%（同条件多次 97–99%） |
+| 未过线样本 | `sem-sm-03`：漏“采样/全量/慢请求”，丢“应/可以”限定词 |
+| 阈值边缘样本 | `sem-sm-01`：覆盖 83%，漏“数据库变更通知”，高于 75% 未判失败 |
+
+评分标准是加权事实覆盖 ≥ 75%、限定词不丢、无禁用表达。它是**事实覆盖代理指标**，不是人工语义评分；通过不代表文风、准确性和可读性合格。`sem-sm-03` 的失败和 `sem-sm-01` 的漏点都是真实语义缺口，不是评分误判，保留在仓库里作为待改进样本。
+
+## 10. 复现建议
 
 - 记录 `ollama --version`、模型 digest、量化格式和显存；
 - 使用固定供电模式，避免笔记本降频；
 - 先跑 `--dry`，确认预检结果；
 - 第一次跑压力集时观察 `report.md` 的 failures 和 fallback，不要只看总数；
-- 语义质量需要单独抽检，结构校验不能替代人工验收。
+- 语义质量用 `benchmarks/semantic/` 单独抽检；结构校验不能替代人工验收。
 
-## 10. 没有测的部分
+## 11. 本地 mock 集成测试
 
-- 语义正确率没有做大规模人工抽检；
+`test/mock-ollama.test.mjs` 起一个本地 HTTP server 模拟 Ollama，不需要模型和 GPU，覆盖四条容易回归的路径：
+
+| 场景 | 期望 |
+|---|---|
+| 正常 JSON 响应 | `status:"ok"`，输出文本落盘 |
+| HTTP 400 上下文溢出 | `code:"context_overflow"`，带 `needed` / `available` |
+| HTTP 200 但非 JSON | `code:"invalid_json_response"` |
+| 响应慢于 `--timeout` | `code:"timeout"`，`timeout_ms` 为指定值 |
+
+```bash
+node test/mock-ollama.test.mjs
+```
+
+它测试的是 worker 的协议解析、超时和结果落盘，不测试真实模型质量。CI 在 Node 18/20 上跑这组测试。
+
+## 12. 没有测的部分
+
+- 语义质量只有 12 条自动抽检，没有大规模人工 gold set；
 - 多用户并发、多卡、32GB 以上显存没有测；
 - Linux/macOS 没有测；
 - 不同 Ollama 版本、不同量化格式的差异没有系统比较。

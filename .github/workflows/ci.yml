@@ -12,8 +12,15 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - run: node --check src/contracts.mjs
+      - run: node --check src/chunk.mjs
       - run: node --check src/worker.mjs
       - run: node --check src/orchestrator.mjs
+      - run: node --check src/calibrate.mjs
+      - run: node --check src/eval.mjs
       - run: node --check src/setup-batch.mjs
       - run: node --check scripts/cloud-fallback.example.mjs
       - run: node test/contracts.test.mjs
+      - run: node test/chunk.test.mjs
+      - run: node test/calibrate.test.mjs
+      - run: node test/eval.test.mjs
+      - run: node test/mock-ollama.test.mjs

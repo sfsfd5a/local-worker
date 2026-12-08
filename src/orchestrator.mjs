@@ -7,7 +7,8 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { OVERHEAD, estTokens, outputLimitFor, validateOutput } from "./contracts.mjs";
+import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, validateOutput } from "./contracts.mjs";
+import { splitText } from "./chunk.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 const args = parse(process.argv.slice(2));
@@ -49,7 +50,7 @@ async function modelCtx(model) {
   for (const k of Object.keys(j.model_info || {})) {
     if (k.endsWith(".context_length") && typeof j.model_info[k] === "number") native = j.model_info[k];
   }
-  const info = { ctx: numCtx || native || 4096, overhead: OVERHEAD[model] || 80 };
+  const info = { ctx: numCtx || native || 4096, overhead: overheadFor(model) };
   ctxCache.set(model, info);
   return info;
 }
@@ -57,28 +58,7 @@ async function modelCtx(model) {
 function budgetFor(task, info) {
   const ctx = task.num_ctx || info.ctx;
   const out = task.params?.num_predict || 900;
-  return Math.floor(ctx * 0.9 - info.overhead - out - estTokens(task.system || ""));
-}
-
-function splitText(text, maxTokens) {
-  const paras = text.split(/\n{2,}/);
-  const chunks = [];
-  let cur = [], curTok = 0;
-  const flush = () => { if (cur.length) { chunks.push(cur.join("\n\n")); cur = []; curTok = 0; } };
-  for (const p of paras) {
-    const t = estTokens(p);
-    if (t > maxTokens) {
-      flush();
-      const ratio = maxTokens / t;
-      const step = Math.max(200, Math.floor(p.length * ratio * 0.9));
-      for (let i = 0; i < p.length; i += step) chunks.push(p.slice(i, i + step));
-      continue;
-    }
-    if (curTok + t > maxTokens) flush();
-    cur.push(p); curTok += t;
-  }
-  flush();
-  return chunks;
+  return Math.floor(ctx * CONTEXT_SAFETY - info.overhead - out - estTokens(task.system || ""));
 }
 
 async function runWorker(tasksRel, outRel, label) {
@@ -128,7 +108,7 @@ async function main() {
     if (task.kind === "embed" || !text) { normal.push(task); continue; }
     const info = await modelCtx(task.model);
     const budget = budgetFor(task, info);
-    if (estTokens(text) > budget) oversized.push({ task, text, budget: Math.floor(budget * 0.92) });
+    if (estTokens(text) > budget) oversized.push({ task, text, budget: Math.floor(budget * CHUNK_SAFETY) });
     else normal.push(task);
   }
   console.log("[plan] normal=" + normal.length + " oversized=" + oversized.length);

@@ -1,6 +1,9 @@
 // 共享契约：各脚本必须用同一张表，否则预检预算会不一致。
 // 数值为各模型的"模板基座" token 数（chat 模板本身的开销），单位 tok。
 // 未知模型统一用 80，宁严勿宽。
+import fs from "node:fs";
+import path from "node:path";
+
 export const OVERHEAD = {
   "gpt-oss-20b:4k": 68,
   "gpt-oss-20b:latest": 68,
@@ -10,14 +13,54 @@ export const OVERHEAD = {
   "qwen3-vl:8b": 40,
 };
 
+// 可选的运行时配置。校准命令会生成 local-worker.config.json；
+// 不在仓库里提交，换机器/换模型后重新生成即可。
+const CONFIG_PATH = process.env.LW_CONFIG || path.resolve(process.cwd(), "local-worker.config.json");
+let USER_CONFIG = {};
+try {
+  USER_CONFIG = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+} catch {
+  // 没有配置文件时使用下面的默认值，CI 和首次运行都不需要额外文件。
+}
+if (!USER_CONFIG || typeof USER_CONFIG !== "object" || Array.isArray(USER_CONFIG)) USER_CONFIG = {};
+
+const positive = (v, dflt) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+};
+
+// 安全系数必须在 (0, 1] 内；配置成 1.5 会让预检直接放行超限请求。
+const fraction = (v, dflt) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 && n <= 1 ? n : dflt;
+};
+
 // 经验比例（同机实测，见 docs/benchmarks.md）：汉字 0.75 tok/字，其他 0.22 tok/字符。
-// 这是上界估计，用于预检，不用于计费。
+// 校准命令会按当前模型改写这两个值；这是上界估计，用于预检，不用于计费。
+export const RATIOS = {
+  cjk: positive(USER_CONFIG.token_ratios && USER_CONFIG.token_ratios.cjk, 0.75),
+  ascii: positive(USER_CONFIG.token_ratios && USER_CONFIG.token_ratios.ascii, 0.22),
+};
+export const CONTEXT_SAFETY = fraction(USER_CONFIG.context_safety, 0.9);
+export const CHUNK_SAFETY = fraction(USER_CONFIG.chunk_safety, 0.92);
+
+export function modelCalibration(model) {
+  return (USER_CONFIG.models && USER_CONFIG.models[model]) || null;
+}
+
+export function overheadFor(model) {
+  const c = modelCalibration(model);
+  return positive(c && c.overhead, OVERHEAD[model] || 80);
+}
+
+export function tokenWeight(ch) {
+  return ch.codePointAt(0) > 0x2e80 ? RATIOS.cjk : RATIOS.ascii;
+}
+
 export function estTokens(s) {
-  let cjk = 0, other = 0;
-  for (const ch of s) {
-    if (ch.codePointAt(0) > 0x2e80) cjk++; else other++;
-  }
-  return Math.ceil(cjk * 0.75 + other * 0.22);
+  let sum = 0;
+  for (const ch of s) sum += tokenWeight(ch);
+  return Math.ceil(sum);
 }
 
 // 输出长度契约：按 Unicode 码点计数，避免 emoji/代理对被算成 2 个字符。

@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 可移植性与语义证据
 
-- 增加 `benchmarks/25-task/`：20 条 rewrite + 5 条 summary 的可复现任务集与输入，附 `npm run bench`。
-- 增加 Issue 模板、CI badge 和 README 首屏参考指标（post-release）。
+- 切块改为句界优先、标点/码点兜底；新增 `src/chunk.mjs`，避免 UTF-16 硬切和代理对截断。
+- 新增 `src/calibrate.mjs`：实测 token 比例、模板开销和生成速度，写入可选的 `local-worker.config.json`；预检、切块余量和超时下限读取该配置。
+- 新增 `benchmarks/semantic/` 12 条事实/限定词抽检集与 `src/eval.mjs`；最近一次 12/12 完成、11/12 通过（覆盖 97%），`sem-sm-03` 未过线，`sem-sm-01` 以 83% 停在阈值边缘。
+- 新增 `test/mock-ollama.test.mjs`，无 GPU 覆盖 400 溢出、非 JSON、超时和正常落盘。
+- 新增 `test/chunk.test.mjs`、`test/calibrate.test.mjs`、`test/eval.test.mjs`；CI 扩展到全部单元与 mock 测试。
+- 新增 `README.en.md`（由本地模型分块翻译后校对），中文 README 增加 English 入口。
+- 25 条回归重新实跑：25/25、190 秒、69.9 tok/s、`qualifier_risk` 5/25（同日多次 88–190 秒）；README 首屏改用最近一次数字和波动范围。
+- `local-worker.config.json` 加入 `.gitignore`。
 
 ## 0.2.1 — First public release
 

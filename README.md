@@ -1,10 +1,12 @@
 # local-worker
 
+[English](README.en.md) | 中文
+
 [![CI](https://github.com/sfsfd5a/local-worker/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sfsfd5a/local-worker/actions/workflows/ci.yml)
 
 **把 Ollama 本地模型当作批量工人，而不是 agent。**
 
-local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它不运行 agent 循环，不维护对话历史，也不把整段上下文反复发给模型；它只负责把一批机械任务可靠地跑完。参考环境下，25 条回归 25/25、88 秒；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
+local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它不运行 agent 循环，不维护对话历史，也不把整段上下文反复发给模型；它只负责把一批机械任务可靠地跑完。参考环境下，25 条回归最近一次 25/25、190 秒（同日多次 88–190 秒，合并重试会拉长）；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
 
 适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位，而不是让本地模型硬扛。
 
@@ -21,6 +23,9 @@ local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 
 
 - **请求前预检**：正文、system、模板基座和输出预算一起估算；超限直接切块，不先发一次等 400。
 - **map-reduce 切块**：超长文本按预算留余量切开，逐块处理，再合并成最终结果。
+- **句界安全切块**：优先在句子边界切，超长句再退化到标点/码点；不会把代理对切成两半，也不会硬切在句子中间。
+- **本机自动校准**：`calibrate` 实测当前模型的 token 比例、模板开销和生成速度，写成本地配置；换机器不用改代码。
+- **语义抽检**：附带 12 条带事实/限定词期望的抽检集和自动评分脚本，把“跑通”和“说对”分开。
 - **按模型分组**：同一模型的任务连续执行，减少显存换入换出；嵌入任务单独分组。
 - **动态超时**：按 `model|kind` 维护指数滑动平均，阈值随输出预算调整，并剥离冷加载时间。
 - **结构化输出**：支持 Ollama 的 `format:"json"` 和 JSON Schema，校验必填字段、长度、points 结构。
@@ -45,6 +50,15 @@ local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 
 ```bash
 ollama list
 ```
+
+换机器或换模型后，先跑一次校准。不加 `--write` 只打印建议值，不落盘：
+
+```bash
+node src/calibrate.mjs --model your-chat-model
+node src/calibrate.mjs --model your-chat-model --write
+```
+
+`--write` 会生成 `local-worker.config.json`，预检比例、模板开销和超时下限按实测值调整。该文件已在 `.gitignore` 中，不需要提交。
 
 把 `tasks.example.jsonl` 里的 `model` 改成你本机已有的模型，然后跑三条示例任务：
 
@@ -99,7 +113,7 @@ tasks.jsonl
 ```
 
 1. **预检**：估算 `正文 + system + 模板基座 + 输出预算`。超过上下文就标记 `context_overflow`，不发送请求。
-2. **切块**：长文按预算的 0.92 切开。块级摘要暂时关闭长度校验，只校验合并后的成品。
+2. **切块**：长文按预算留余量切开；优先句子边界，超长句退化到标点/码点，避免切断语义或代理对。块级摘要暂时关闭长度校验，只校验合并后的成品。
 3. **分组**：按模型聚合同类任务。12GB 显存通常放不下两个 10GB 模型，分组能把切换次数从“任务数”降到“模型数”。
 4. **执行与超时**：通过 Ollama 原生 `/api/chat` 调用；超时阈值按 `model|kind` 的 EMA 动态调整，冷加载时间不计入核心耗时。
 5. **校验与补位**：检查 JSON、必填字段、长度和 points 结构。不可重试的失败写入 `fallback.jsonl`；已成功的任务按输入 SHA-1 跳过。
@@ -170,6 +184,20 @@ node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batc
 - **专业文本可能被“复述”而不是改写**。150 字硬约束下，模型有时会为了不超长而直接照抄原句。需要深度改写时，在 `system` 里明确加一句：“必须大幅调整句式结构，不要照抄原句。”
 - **summary 的硬约束可能逼出“拼接要点”**。60 字上限下，模型可能为了凑字数把多条要点塞进一句。长文摘要建议把 `limits.summary` 放宽到 80 左右，例如 `"limits":{"summary":80}`；或者在 `system` 里写“不要为凑字数拼接要点，宁可少写”。
 
+## 语义抽检
+
+成功率和 JSON 校验只能说明“跑完、结构对”。为了给语义质量一个可重复的证据，仓库附带 12 条抽检集：6 条改写、3 条摘要、3 条翻译。每条都标了必须出现的事实、不能丢的限定词和禁用表达。
+
+```bash
+node src/orchestrator.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic
+node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic
+cat out-semantic/semantic-report.md
+```
+
+自动评分按事实覆盖率、限定词保留和禁用表达判定，默认 75% 覆盖为通过。最近一次实跑 12/12 完成、11/12 通过，平均事实覆盖 97%（同条件多次为 97–99%）；唯一未过线的是 `sem-sm-03`：摘要漏掉“采样/全量/慢请求”，并丢失“应/可以”的情态限定词。另有一条 `sem-sm-01` 覆盖率 83%，漏掉“数据库变更通知”，但高于 75% 阈值，未判失败。这两个都是真实语义缺口，不是脚本误判。
+
+这是**事实覆盖代理指标，不是人工 gold set**。它能发现漏点、错译和限定词漂移，不能替代人工判断文风、准确性和可读性。
+
 ## 参考结果
 
 在一台 12GB 显存的 Windows 笔记本、Ollama 0.40.21 上：
@@ -177,23 +205,26 @@ node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batc
 | 场景 | 结果 |
 |---|---|
 | 200 条混合压力集 | 200/200，541 秒，71.2 tok/s，模型切换 1 次，0 条补位 |
-| 25 条长度/限定词回归 | 25/25，88 秒，89.8 tok/s，0 条补位；`qualifier_risk` 2/25 |
+| 25 条长度/限定词回归 | 25/25，190 秒，69.9 tok/s，0 条补位；`qualifier_risk` 5/25（本次实跑） |
+| 12 条语义抽检 | 12/12 完成；11/12 通过事实覆盖检查（本次覆盖 97%；另有 1 条 83% 未触发失败阈值） |
 | 3 条示例任务 | 3/3，约 14–31 秒（取决于是否冷启动） |
 
-> 口径提示：200 条压力集对应 0.2.0 时期的两段 rewrite 输入；25 条回归对应 0.2.1 的单主题输入。两套任务集不同，成功率与耗时不可直接横比。
+> 口径提示：200 条压力集对应 0.2.0 时期的两段 rewrite 输入；25 条回归对应 0.2.1 的单主题输入。两套任务集不同，成功率与耗时不可直接横比。25 条回归在 2026-12-08 的多次实跑为 88–190 秒、`qualifier_risk` 2/25–5/25；差异来自模型热态、采样和合并重试（本次 `bs-002` 合并尝试 2 次、单条 43 秒），成功率稳定，耗时和风险标记不要当常量。
 
-这些数字表示请求成功、JSON 可解析、必填字段齐全，**不表示语义质量合格**。模型、量化、显存、供电状态都会改变结果；复现前请记录 `ollama --version` 和模型 digest。详细方法、token 比例、接口坑和动态超时公式见 [docs/benchmarks.md](docs/benchmarks.md)。25 条任务集和输入已随仓库提供，见 [benchmarks/25-task](benchmarks/25-task/)；在仓库根目录运行 `node src/orchestrator.mjs --tasks benchmarks/25-task/tasks.jsonl --out out-regression` 即可复跑。
+前几行的成功率和耗时表示请求成功、JSON 可解析、必填字段齐全，**不表示单条输出语义合格**；语义抽检也只覆盖 12 条样本。模型、量化、显存、供电状态都会改变结果；复现前请记录 `ollama --version` 和模型 digest。详细方法、token 比例、接口坑和动态超时公式见 [docs/benchmarks.md](docs/benchmarks.md)。25 条任务集和输入已随仓库提供，见 [benchmarks/25-task](benchmarks/25-task/)；在仓库根目录运行 `node src/orchestrator.mjs --tasks benchmarks/25-task/tasks.jsonl --out out-regression` 即可复跑。
 
 ## 边界与已知限制
 
 - **只适配 Ollama 原生 `/api/chat`**。走 `/v1/chat/completions` 会丢失 `num_ctx`。
 - **单机、单进程、单并发**。没有测试多用户并发、多卡和 Linux/macOS；参考环境是 Windows。
-- **不做语义验收**。结构校验能自动化，摘要是否准确、翻译是否地道、改写是否保留原意，仍需要人工抽检。
+- **可移植性靠校准**。token 比例、模板开销和超时下限来自本机实测；换模型或换机器后先跑 `calibrate`，否则预检会偏保守或偏激进。
+- **语义验收仍是启发式**。12 条抽检集能发现事实漏点和限定词漂移，但不是人工 gold set；摘要是否准确、翻译是否地道、改写是否保留原意，仍需要人工复核。
 - **两套基准不可直接横比**。200 条压力集使用 0.2.0 时期的两段 rewrite 输入，25 条回归使用 0.2.1 的单主题输入；成功率与耗时对应不同任务集。
 - **改写没有最低长度契约**。150 字是上限，不是必须写满；当前 20 条回归成品为 57–125 字，其中 18 条低于 100 字。
-- **限定词保真未清零**。25 条回归中仍有 2 条被标记为风险：把“应”改成“一定”，或丢掉“不一定”。极端长度兜底可能牺牲限定词；该标记是启发式，不是语义验收。
+- **限定词保真未清零**。25 条回归本次有 5 条被标记为风险（历史 2–5 条）：把“应”改成“一定”，或丢掉“不一定”。极端长度兜底可能牺牲限定词；该标记是启发式，不是语义验收。
 - **points 结构校验不等于语义合格**。它只检查条数、单项长度和拼接字符，不判断要点是否重复、遗漏或与 summary 脱节。
 - **`--trust-existing` 是一个信任开关**，不校验输入哈希；不要在普通重跑中使用。
+- **切块仍会丢跨块上下文**。句子边界和码点安全解决的是“不切断”，不是“合并后语义完整”；长文摘要的跨块指代和全局结构仍可能丢失。
 - **没有实现 Web UI 或数据库**。所有状态都在 JSON 文件和输入哈希里。
 
 ## 为什么不让本地模型直接跑 agent
@@ -205,12 +236,16 @@ node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batc
 ```text
 local-worker/
 ├── src/
-│   ├── contracts.mjs        # 共享的 token 估算、长度/points/限定词校验
+│   ├── contracts.mjs        # 共享的 token 估算、运行时配置、长度/points/限定词校验
+│   ├── chunk.mjs            # 句界/码点安全切块
 │   ├── worker.mjs           # 执行器：预检、调用 Ollama、校验、落盘、续跑
 │   ├── orchestrator.mjs     # 编排：切块、合并、报告、补位清单
+│   ├── calibrate.mjs        # 实测 token 比例、模板开销和生成速度
+│   ├── eval.mjs             # 语义抽检评分
 │   └── setup-batch.mjs      # 生成 200 条压力集（模板内联）
 ├── benchmarks/
-│   └── 25-task/             # 20 条 rewrite + 5 条 summary，含输入
+│   ├── 25-task/             # 20 条 rewrite + 5 条 summary，含输入
+│   └── semantic/            # 12 条事实/限定词抽检，含输入
 ├── examples/                # 示例输入
 ├── scripts/
 │   └── cloud-fallback.example.mjs   # 云端补位骨架（OpenAI 兼容）
@@ -219,7 +254,11 @@ local-worker/
 │   ├── benchmarks.md        # 基准方法、token 比例、接口坑
 │   └── agent-orchestration.md # 在 agent/CI 中驱动的可选示例
 ├── test/
-│   └── contracts.test.mjs   # 契约测试（node:test）
+│   ├── contracts.test.mjs   # 契约测试（node:test）
+│   ├── chunk.test.mjs       # 切块边界与代理对
+│   ├── calibrate.test.mjs   # 校准结果合并
+│   ├── eval.test.mjs        # 语义评分
+│   └── mock-ollama.test.mjs # 本地 mock Ollama 集成测试
 ├── tasks.example.jsonl      # 3 条最小任务
 ├── package.json
 ├── CONTRIBUTING.md
@@ -233,10 +272,17 @@ local-worker/
 
 ```bash
 node --check src/contracts.mjs
+node --check src/chunk.mjs
 node --check src/worker.mjs
 node --check src/orchestrator.mjs
+node --check src/calibrate.mjs
+node --check src/eval.mjs
 node --check src/setup-batch.mjs
 node test/contracts.test.mjs
+node test/chunk.test.mjs
+node test/calibrate.test.mjs
+node test/eval.test.mjs
+node test/mock-ollama.test.mjs
 ```
 
 需要真实端到端验证时，用 `tasks.example.jsonl` 跑 `out-demo`。更多约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。

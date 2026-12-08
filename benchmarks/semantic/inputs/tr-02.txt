@@ -1,0 +1,1 @@
+Calibration measures the token ratio and generation speed of the model on the current machine. Run it after changing hardware or models. The measured values make the precheck and timeout estimates more accurate, and they are stored in a local config file that is not committed.

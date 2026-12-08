@@ -9,7 +9,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { OVERHEAD, estTokens, qualifierRisk, validateOutput, withQualifierRule } from "./contracts.mjs";
+import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, validateOutput, withQualifierRule } from "./contracts.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 
@@ -75,7 +75,7 @@ async function modelInfo(model) {
   for (const k of Object.keys(j.model_info || {})) {
     if (k.endsWith(".context_length") && typeof j.model_info[k] === "number") native = j.model_info[k];
   }
-  const info = { ctx: numCtx || native || 4096, overhead: OVERHEAD[model] || 80 };
+  const info = { ctx: numCtx || native || 4096, overhead: overheadFor(model) };
   modelCache.set(model, info);
   return info;
 }
@@ -84,7 +84,7 @@ function precheck(task, text, info) {
   const ctx = task.num_ctx || info.ctx;
   const budget = task.params?.num_predict || defaultNumPredict(task, ctx);
   const need = estTokens(text) + estTokens(withQualifierRule(task, task.system || "")) + info.overhead + budget;
-  if (need > ctx * 0.9) {
+  if (need > ctx * CONTEXT_SAFETY) {
     throw mkErr("context_overflow", "预检超限: need~" + need + " ctx=" + ctx, { needed: need, available: ctx });
   }
 }
@@ -258,7 +258,10 @@ async function runChatTask(task) {
     const emaKey = task.model + "|" + task.kind;
     const ema = taskEma.get(emaKey);
     // 下限跟随输出预算：900 tok 的合并任务至少 22.5s，避免被快任务拉低的 EMA 误杀。
-    const floorMs = Math.min(60000, Math.max(10000, Math.round(budget * 25)));
+    const cal = modelCalibration(task.model);
+    const floorMs = cal && cal.tok_per_s
+      ? Math.min(60000, Math.max(10000, Math.round((budget / cal.tok_per_s) * 1000 * 1.5 + 3000)))
+      : Math.min(60000, Math.max(10000, Math.round(budget * 25)));
     const timeoutMs = args.timeout
       || (ema ? Math.min(600000, Math.max(floorMs, Math.round(ema * args.timeoutFactor + 3000)))
                : Math.min(180000, Math.max(120000, 90000 + budget * 20)));
@@ -281,7 +284,7 @@ async function runChatTask(task) {
       const tooLong = e.code === "output_invalid";
       if (!tooLong) retry = null;
       const over = e.code === "empty_content" || e.code === "schema_invalid";
-      const ceiling = Math.floor(ctx * 0.9) - promptEst - 64;
+      const ceiling = Math.floor(ctx * CONTEXT_SAFETY) - promptEst - 64;
       if (tooLong && attempt < 4) {
         // 长度超限主要靠纠正指令；gpt-oss 的思考会吃掉预算，给足输出空间再重试。
         // 第 4 次是"长度硬兜底"：关闭限定词注入，先保证不超过上限；风险由报告标记。

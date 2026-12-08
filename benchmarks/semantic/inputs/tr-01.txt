@@ -1,0 +1,1 @@
+Local models are useful as batch workers, not as agents. They can rewrite, translate, or summarize a queue of independent documents, but they cannot hold a long agent loop. Keep each request small, validate the JSON, and send failures to a cloud fallback instead of retrying forever.

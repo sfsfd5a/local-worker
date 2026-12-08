@@ -1,6 +1,6 @@
 {
   "name": "local-worker",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Run Ollama local models as batch workers: preflight, chunk, group, validate, resume, and hand long-tail failures to a cloud fallback.",
   "type": "module",
   "engines": {
@@ -18,8 +18,11 @@
     "demo": "node src/orchestrator.mjs --tasks tasks.example.jsonl --out out-demo",
     "bench": "node src/orchestrator.mjs --tasks benchmarks/25-task/tasks.jsonl --out out-regression",
     "stress": "node src/setup-batch.mjs && node src/orchestrator.mjs --tasks tasks-batch.jsonl --out out-batch",
-    "check": "node --check src/contracts.mjs && node --check src/worker.mjs && node --check src/orchestrator.mjs && node --check src/setup-batch.mjs",
-    "test": "node test/contracts.test.mjs"
+    "calibrate": "node src/calibrate.mjs",
+    "semantic": "node src/orchestrator.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic && node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic",
+    "eval": "node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic",
+    "check": "node --check src/contracts.mjs && node --check src/chunk.mjs && node --check src/worker.mjs && node --check src/orchestrator.mjs && node --check src/calibrate.mjs && node --check src/eval.mjs && node --check src/setup-batch.mjs",
+    "test": "node test/contracts.test.mjs && node test/chunk.test.mjs && node test/calibrate.test.mjs && node test/eval.test.mjs && node test/mock-ollama.test.mjs"
   },
   "license": "MIT"
 }
