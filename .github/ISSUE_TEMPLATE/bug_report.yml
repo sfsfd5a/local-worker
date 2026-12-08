@@ -1,0 +1,115 @@
+name: Bug report
+description: 报告一条失败任务、崩溃或错误的 report。
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先看 [运行手册](https://github.com/sfsfd5a/local-worker/blob/main/docs/workflow.md)，out-*/report.md 和 fallback.jsonl 是排查的第一入口。
+        请删除密钥、内网地址和隐私文本；大文件请拖进文本框，或只贴相关片段。
+
+  - type: input
+    id: summary
+    attributes:
+      label: 一句话描述
+      placeholder: 例如：第 37 条 review 任务返回空内容，error.code=empty_content
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: 请贴 node -v、ollama --version、ollama list（模型名和 digest）以及显存大小。
+      placeholder: |
+        OS:
+        Node:
+        Ollama:
+        GPU / VRAM:
+        ollama list:
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: 复现命令
+      description: 完整命令；如果用了 --trust-existing 请明确写出。
+      placeholder: node src/orchestrator.mjs --tasks tasks.jsonl --out out-batch
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 失败阶段
+      options:
+        - 预检 / precheck
+        - 调用模型 / chat
+        - 切块合并 / merge
+        - 输出校验 / validate
+        - 补位 / fallback
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: report.md / report.json
+      description: 贴失败摘要、失败任务 id 和 error.code。大文件请拖入，或只贴相关段落。
+      placeholder: |
+        失败任务：
+        error.code：
+        report 片段：
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_json
+    attributes:
+      label: 失败任务的 out/<id>.json
+      description: 重点贴 error.code 和 meta（attempts、chunked、timeout_ms、qualifier_risk 等）。
+      placeholder: |
+        {
+          "id": "...",
+          "ok": false,
+          "error": { "code": "..." },
+          "meta": { ... }
+        }
+    validations:
+      required: true
+
+  - type: textarea
+    id: fallback
+    attributes:
+      label: fallback.jsonl
+      description: 有补位就贴对应行；没有就写“无”。
+      placeholder: 无
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reproducibility
+    attributes:
+      label: 可复现性
+      options:
+        - 每次都能复现
+        - 间歇出现
+        - 只出现过一次
+        - 还没试过重跑
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过现有 issue，没有重复。
+          required: true
+        - label: 我已删除密钥、内网地址和个人数据。
+          required: true
+        - label: 我理解 --trust-existing 会跳过输入哈希校验，并确认它不是失败原因。
+          required: false

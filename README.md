@@ -1,8 +1,10 @@
 # local-worker
 
+[![CI](https://github.com/sfsfd5a/local-worker/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sfsfd5a/local-worker/actions/workflows/ci.yml)
+
 **把 Ollama 本地模型当作批量工人，而不是 agent。**
 
-local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它不运行 agent 循环，不维护对话历史，也不把整段上下文反复发给模型；它只负责把一批机械任务可靠地跑完。
+local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它不运行 agent 循环，不维护对话历史，也不把整段上下文反复发给模型；它只负责把一批机械任务可靠地跑完。参考环境下，25 条回归 25/25、88 秒；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
 
 适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位，而不是让本地模型硬扛。
 
@@ -236,6 +238,11 @@ node test/contracts.test.mjs
 ```
 
 需要真实端到端验证时，用 `tasks.example.jsonl` 跑 `out-demo`。更多约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 反馈
+
+- **失败任务**：用 Bug report，附 `out-*/report.md` 或 `report.json`、失败任务的 `out/<id>.json` 和 `fallback.jsonl`。
+- **基准结果**：用 Benchmark report，附任务集、`run-summary.json`、显存和模型 digest。
 
 ## License
 

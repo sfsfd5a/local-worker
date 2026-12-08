@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 运行手册与排查顺序
+    url: https://github.com/sfsfd5a/local-worker/blob/main/docs/workflow.md
+    about: 先按五步 runbook 检查 report.md、fallback.jsonl 和 --trust-existing。
