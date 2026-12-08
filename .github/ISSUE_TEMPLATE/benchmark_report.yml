@@ -28,7 +28,7 @@ body:
     id: task_set
     attributes:
       label: 任务集
-      description: 25 条参考回归 / 200 条压力集 / 自己的任务集。请附 tasks-*.jsonl 或说明与参考集的差异。
+      description: 25 条参考回归可直接用 benchmarks/25-task/tasks.jsonl；200 条压力集用 src/setup-batch.mjs 生成；自己的任务集请附 tasks-*.jsonl 或说明差异。
       placeholder: 25 条回归；任务是 20 rewrite + 5 summary
     validations:
       required: true
@@ -38,7 +38,7 @@ body:
     attributes:
       label: 运行命令
       description: 完整命令，包括任务文件和输出目录。
-      placeholder: node src/orchestrator.mjs --tasks tasks.jsonl --out out-regression
+      placeholder: node src/orchestrator.mjs --tasks benchmarks/25-task/tasks.jsonl --out out-regression
     validations:
       required: true
 

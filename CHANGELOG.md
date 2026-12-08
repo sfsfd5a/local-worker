@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- 增加 `benchmarks/25-task/`：20 条 rewrite + 5 条 summary 的可复现任务集与输入，附 `npm run bench`。
+- 增加 Issue 模板、CI badge 和 README 首屏参考指标（post-release）。
+
 ## 0.2.1 — First public release
 
 - 零依赖的 Node.js 批处理流水线，面向 Ollama 本地模型。

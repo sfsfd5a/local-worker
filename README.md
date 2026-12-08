@@ -182,7 +182,7 @@ node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batc
 
 > 口径提示：200 条压力集对应 0.2.0 时期的两段 rewrite 输入；25 条回归对应 0.2.1 的单主题输入。两套任务集不同，成功率与耗时不可直接横比。
 
-这些数字表示请求成功、JSON 可解析、必填字段齐全，**不表示语义质量合格**。模型、量化、显存、供电状态都会改变结果；复现前请记录 `ollama --version` 和模型 digest。详细方法、token 比例、接口坑和动态超时公式见 [docs/benchmarks.md](docs/benchmarks.md)。
+这些数字表示请求成功、JSON 可解析、必填字段齐全，**不表示语义质量合格**。模型、量化、显存、供电状态都会改变结果；复现前请记录 `ollama --version` 和模型 digest。详细方法、token 比例、接口坑和动态超时公式见 [docs/benchmarks.md](docs/benchmarks.md)。25 条任务集和输入已随仓库提供，见 [benchmarks/25-task](benchmarks/25-task/)；在仓库根目录运行 `node src/orchestrator.mjs --tasks benchmarks/25-task/tasks.jsonl --out out-regression` 即可复跑。
 
 ## 边界与已知限制
 
@@ -209,6 +209,8 @@ local-worker/
 │   ├── worker.mjs           # 执行器：预检、调用 Ollama、校验、落盘、续跑
 │   ├── orchestrator.mjs     # 编排：切块、合并、报告、补位清单
 │   └── setup-batch.mjs      # 生成 200 条压力集（模板内联）
+├── benchmarks/
+│   └── 25-task/             # 20 条 rewrite + 5 条 summary，含输入
 ├── examples/                # 示例输入
 ├── scripts/
 │   └── cloud-fallback.example.mjs   # 云端补位骨架（OpenAI 兼容）

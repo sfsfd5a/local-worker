@@ -107,6 +107,8 @@ request (20958 tokens) exceeds the available context size (4096 tokens)
 
 测试集：20 条改写 + 5 条摘要（其中 5 篇长文切成 20 块）。
 
+任务集与输入已随仓库提供：[benchmarks/25-task/](../benchmarks/25-task/)。在仓库根目录执行 `node src/orchestrator.mjs --tasks benchmarks/25-task/tasks.jsonl --out out-regression` 即可复跑。
+
 | 指标 | 值 |
 |---|---|
 | 成功率 | 25/25 |
@@ -117,6 +119,8 @@ request (20958 tokens) exceeds the available context size (4096 tokens)
 | 补位 | 0 条 |
 | 改写成品长度 | 57–125 字；18 条低于 100 字，最短 57 字 |
 | `qualifier_risk` | 2/25 |
+
+> 2026-12-08 用该目录复跑：25/25、126 秒、108.9 tok/s、`qualifier_risk` 4/25。与上表差异来自模型热态、合并耗时和采样波动；成功率稳定，耗时和风险标记不要当常量。
 
 几个已知边界：
 
