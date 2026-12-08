@@ -1,0 +1,19 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: node --check src/contracts.mjs
+      - run: node --check src/worker.mjs
+      - run: node --check src/orchestrator.mjs
+      - run: node --check src/setup-batch.mjs
+      - run: node --check scripts/cloud-fallback.example.mjs
+      - run: node test/contracts.test.mjs

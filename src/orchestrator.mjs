@@ -1,0 +1,383 @@
+#!/usr/bin/env node
+/**
+ * orchestrator.mjs - 批处理编排：
+ *   预检 -> 超长切块(map) -> 调 worker -> 合并(reduce) -> 校验 -> 报告 -> 抽检
+ *
+ * 用法: node orchestrator.mjs --tasks tasks-batch.jsonl --out out-batch
+ */
+import fs from "node:fs/promises";
+import path from "node:path";
+import { OVERHEAD, estTokens, outputLimitFor, validateOutput } from "./contracts.mjs";
+
+const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
+const args = parse(process.argv.slice(2));
+const ROOT = path.resolve(args.root || ".");
+const TASKS = path.resolve(ROOT, args.tasks || "tasks-batch.jsonl");
+const OUT = path.resolve(ROOT, args.out || "out-batch");
+const WORK = path.join(ROOT, "work");
+const CHUNK_OUT = path.join(OUT, "chunks");
+const MERGE_OUT = path.join(OUT, "merge");
+const OUT_REL = path.relative(ROOT, OUT).split(path.sep).join("/");
+
+function parse(argv) {
+  const o = { root: ".", tasks: "tasks-batch.jsonl", out: "out-batch" };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--root") o.root = argv[++i];
+    else if (a === "--tasks") o.tasks = argv[++i];
+    else if (a === "--out") o.out = argv[++i];
+    else if (a === "--timeout") o.timeout = Number(argv[++i]);
+    else if (a === "--timeout-factor") o.timeoutFactor = Number(argv[++i]);
+    else if (a === "--force") o.force = true;
+    else if (a === "--trust-existing") o.trustExisting = true;
+  }
+  return o;
+}
+
+const ctxCache = new Map();
+
+async function modelCtx(model) {
+  if (ctxCache.has(model)) return ctxCache.get(model);
+  const res = await fetch(OLLAMA + "/api/show", { method: "POST", body: JSON.stringify({ model }) });
+  if (!res.ok) throw new Error("model not found: " + model);
+  const j = await res.json();
+  let numCtx = null, native = null;
+  for (const line of String(j.parameters || "").split("\n")) {
+    const m = /^num_ctx\s+(\d+)/.exec(line.trim());
+    if (m) numCtx = Number(m[1]);
+  }
+  for (const k of Object.keys(j.model_info || {})) {
+    if (k.endsWith(".context_length") && typeof j.model_info[k] === "number") native = j.model_info[k];
+  }
+  const info = { ctx: numCtx || native || 4096, overhead: OVERHEAD[model] || 80 };
+  ctxCache.set(model, info);
+  return info;
+}
+
+function budgetFor(task, info) {
+  const ctx = task.num_ctx || info.ctx;
+  const out = task.params?.num_predict || 900;
+  return Math.floor(ctx * 0.9 - info.overhead - out - estTokens(task.system || ""));
+}
+
+function splitText(text, maxTokens) {
+  const paras = text.split(/\n{2,}/);
+  const chunks = [];
+  let cur = [], curTok = 0;
+  const flush = () => { if (cur.length) { chunks.push(cur.join("\n\n")); cur = []; curTok = 0; } };
+  for (const p of paras) {
+    const t = estTokens(p);
+    if (t > maxTokens) {
+      flush();
+      const ratio = maxTokens / t;
+      const step = Math.max(200, Math.floor(p.length * ratio * 0.9));
+      for (let i = 0; i < p.length; i += step) chunks.push(p.slice(i, i + step));
+      continue;
+    }
+    if (curTok + t > maxTokens) flush();
+    cur.push(p); curTok += t;
+  }
+  flush();
+  return chunks;
+}
+
+async function runWorker(tasksRel, outRel, label) {
+  // 沙箱禁止 spawn 子进程（EPERM），改为同进程加载 worker 并调用 main()
+  const argv = [process.argv[0], "orchestrator.mjs", "--root", ROOT, "--tasks", tasksRel, "--out", outRel];
+  if (args.timeout) argv.push("--timeout", String(args.timeout));
+  if (args.timeoutFactor) argv.push("--timeout-factor", String(args.timeoutFactor));
+  if (args.force) argv.push("--force");
+  if (args.trustExisting) argv.push("--trust-existing");
+  process.argv = argv;
+  const mod = await import("./worker.mjs?phase=" + encodeURIComponent(label + "-" + outRel));
+  await mod.main();
+  const code = process.exitCode || 0;
+  process.exitCode = 0;
+  return { code, label };
+}
+
+async function readJson(p, dflt) {
+  try { return JSON.parse(await fs.readFile(p, "utf8")); } catch { return dflt; }
+}
+
+async function writeJson(p, v) {
+  const tmp = p + ".tmp-" + process.pid;
+  await fs.writeFile(tmp, JSON.stringify(v, null, 2), "utf8");
+  await fs.rename(tmp, p);
+}
+
+async function main() {
+  const t0 = Date.now();
+  await fs.mkdir(WORK, { recursive: true });
+  await fs.mkdir(OUT, { recursive: true });
+  await fs.mkdir(CHUNK_OUT, { recursive: true });
+  await fs.mkdir(MERGE_OUT, { recursive: true });
+
+  const all = [];
+  for (const line of (await fs.readFile(TASKS, "utf8")).split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { all.push(JSON.parse(line)); } catch { /* worker 会报坏行 */ }
+  }
+  console.log("[plan] tasks=" + all.length);
+
+  const normal = [];
+  const oversized = [];
+  for (const task of all) {
+    const text = task.kind === "embed" ? "" : await fs.readFile(path.resolve(ROOT, task.input), "utf8").catch(() => "");
+    task._excerpt = (text || "").slice(0, 60).replace(/\s+/g, " ");
+    if (task.kind === "embed" || !text) { normal.push(task); continue; }
+    const info = await modelCtx(task.model);
+    const budget = budgetFor(task, info);
+    if (estTokens(text) > budget) oversized.push({ task, text, budget: Math.floor(budget * 0.92) });
+    else normal.push(task);
+  }
+  console.log("[plan] normal=" + normal.length + " oversized=" + oversized.length);
+
+  const chunkTasks = [];
+  const plan = [];
+  for (const o of oversized) {
+    const parts = splitText(o.text, o.budget);
+    const ids = [];
+    for (let k = 0; k < parts.length; k++) {
+      const cid = o.task.id + "-c" + (k + 1);
+      const rel = "work/" + cid + ".txt";
+      await fs.writeFile(path.resolve(ROOT, rel), parts[k], "utf8");
+      ids.push(cid);
+      chunkTasks.push(Object.assign({}, o.task, {
+        id: cid, input: rel, limits: null,
+        system: (o.task.system || "") + " 这是长文的一个片段（第 " + (k + 1) + "/" + parts.length + " 段），只处理本段。",
+      }));
+    }
+    plan.push({ id: o.task.id, task: o.task, chunks: ids });
+    console.log("[chunk] " + o.task.id + " -> " + parts.length + " 段");
+  }
+
+  let chunkSummary = null;
+  if (chunkTasks.length) {
+    await fs.writeFile(path.join(WORK, "chunks.jsonl"), chunkTasks.map((t) => JSON.stringify(t)).join("\n") + "\n", "utf8");
+    console.log("[run] chunk tasks=" + chunkTasks.length);
+    const r = await runWorker("work/chunks.jsonl", OUT_REL + "/chunks", "chunks");
+    chunkSummary = await readJson(path.join(CHUNK_OUT, "run-summary.json"), null);
+    console.log("[run] chunk worker exit=" + r.code);
+  }
+
+  const mergeTasks = [];
+  const merges = [];
+  for (const p of plan) {
+    const outs = [];
+    let failed = null;
+    for (const cid of p.chunks) {
+      const r = await readJson(path.join(CHUNK_OUT, cid + ".json"), null);
+      if (!r || r.status !== "ok") { failed = (r && r.error) || { code: "chunk_missing" }; break; }
+      outs.push(r.output);
+    }
+    if (failed) { merges.push({ id: p.id, error: failed }); continue; }
+    if (p.task.format === "json" || p.task.schema) {
+      const text = "以下是对同一份长文分 " + outs.length + " 段得到的结构化结果，请合并去重，输出同一结构。\n\n" +
+        outs.map((o, i) => "片段 " + (i + 1) + "：" + JSON.stringify(o)).join("\n");
+      const rel = "work/" + p.id + ".merge.txt";
+      await fs.writeFile(path.resolve(ROOT, rel), text, "utf8");
+      const mid = p.id + "-m";
+      const schema = p.task.schema ? JSON.parse(JSON.stringify(p.task.schema)) : undefined;
+      if (schema && schema.properties && schema.properties.points) {
+        schema.properties.points.minItems = 2;
+        schema.properties.points.maxItems = 5;
+        if (schema.properties.points.items) schema.properties.points.items.maxLength = 80;
+      }
+      mergeTasks.push(Object.assign({}, p.task, { id: mid, input: rel,
+        schema,
+        system: "把多段结果合并为一份，去重、保持原 JSON 结构。" +
+          " points 必须是 2–5 个独立字符串，每项只写一个要点、不超过 80 字；不得用字面量 ','、换行或嵌套 JSON 把多条拼进一项。" +
+          ((outputLimitFor(p.task) || {}).summary ? " summary 字段必须不超过 " + outputLimitFor(p.task).summary + " 个字符。" : ""),
+        params: Object.assign({}, p.task.params, { num_predict: 1536 }) }));
+      merges.push({ id: p.id, mergeId: mid, kind: "json" });
+    } else {
+      merges.push({ id: p.id, kind: "text", text: outs.map((o) => o.text || "").join("\n\n"), chunks: outs.length });
+    }
+  }
+  if (mergeTasks.length) {
+    await fs.writeFile(path.join(WORK, "merge.jsonl"), mergeTasks.map((t) => JSON.stringify(t)).join("\n") + "\n", "utf8");
+    console.log("[run] merge tasks=" + mergeTasks.length);
+    const r = await runWorker("work/merge.jsonl", OUT_REL + "/merge", "merge");
+    console.log("[run] merge worker exit=" + r.code);
+  }
+
+  let normalSummary = null;
+  if (normal.length) {
+    await fs.writeFile(path.join(WORK, "normal.jsonl"), normal.map((t) => JSON.stringify(t)).join("\n") + "\n", "utf8");
+    console.log("[run] normal tasks=" + normal.length);
+    const r = await runWorker("work/normal.jsonl", OUT_REL, "normal");
+    normalSummary = await readJson(path.join(OUT, "run-summary.json"), null);
+    console.log("[run] normal worker exit=" + r.code);
+  }
+
+  const rows = [];
+  for (const task of all) {
+    let rec = await readJson(path.join(OUT, task.id + ".json"), null);
+    if (!rec) {
+      const m = merges.find((x) => x.id === task.id);
+      if (m && m.error) rec = { id: task.id, status: "error", error: m.error, meta: { chunked: true } };
+      else if (m && m.kind === "text") rec = { id: task.id, status: "ok", model: task.model, output: { text: m.text }, meta: { chunked: true, chunks: m.chunks } };
+      else if (m && m.mergeId) {
+        const mr = await readJson(path.join(MERGE_OUT, m.mergeId + ".json"), null);
+        rec = (mr && mr.status === "ok")
+          ? { id: task.id, status: "ok", model: task.model, output: mr.output,
+              meta: Object.assign({ chunked: true, merged: true },
+                mr.meta && mr.meta.qualifier_risk ? { qualifier_risk: mr.meta.qualifier_risk } : {}) }
+          : { id: task.id, status: "error", error: (mr && mr.error) || { code: "merge_missing" }, meta: { chunked: true } };
+      }
+      if (rec) await writeJson(path.join(OUT, task.id + ".json"), rec);
+    }
+    if (!rec) rec = { id: task.id, status: "error", error: { code: "missing" } };
+    if (rec.status === "ok") {
+      const before = rec.status;
+      rec = verify(task, rec);
+      // 校验失败要落盘，否则 --trust-existing 和 fallback reconcile 会继续把它当 ok。
+      if (before === "ok" && rec.status !== "ok") await writeJson(path.join(OUT, task.id + ".json"), rec);
+    }
+    rows.push({ task, rec });
+  }
+
+  const fallback = rows.filter((r) => r.rec.status !== "ok").map((r) => ({
+    id: r.task.id, kind: r.task.kind, model: r.task.model, input: r.task.input,
+    reason: (r.rec.error && r.rec.error.code) || "error",
+    message: (r.rec.error && r.rec.error.message) || null,
+    timeout_ms: (r.rec.error && r.rec.error.timeout_ms) || null,
+  }));
+  if (fallback.length) {
+    await fs.writeFile(path.join(OUT, "fallback.jsonl"), fallback.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+    console.log("[fallback] " + fallback.length + " 条转入云端补位队列: " + fallback.map((x) => x.id + "(" + x.reason + ")").join(", "));
+  } else {
+    // 重跑到同一 out 目录时，别让上一轮的补位队列冒充本轮结果。
+    await fs.rm(path.join(OUT, "fallback.jsonl"), { force: true });
+  }
+
+  const stats = summarize(rows);
+  const step = Math.max(1, Math.floor(rows.length / 12));
+  const spot = rows.filter((r) => r.rec.status === "ok").filter((_, i) => i % step === 0).slice(0, 12);
+  const report = renderReport(stats, rows, spot, normalSummary, chunkSummary, merges, Date.now() - t0, fallback);
+  await fs.writeFile(path.join(OUT, "report.md"), report, "utf8");
+  await writeJson(path.join(OUT, "report.json"), {
+    stats,
+    rows: rows.map((r) => ({ id: r.task.id, kind: r.task.kind, model: r.task.model,
+      status: r.rec.status, code: (r.rec.error && r.rec.error.code) || null,
+      tok_per_s: (r.rec.meta && r.rec.meta.tok_per_s) || null,
+      qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null })),
+  });
+  console.log(report.split("\n").slice(0, 26).join("\n"));
+}
+
+function verify(task, rec) {
+  const m = Object.assign({}, rec.meta || {});
+  if (task.kind === "embed") {
+    const v = rec.output && rec.output.vector;
+    m.verified = Array.isArray(v) && v.length === 1024;
+    if (!m.verified) { rec.status = "error"; rec.error = { code: "bad_embedding" }; }
+    rec.meta = m;
+    return rec;
+  }
+  if (task.format === "json" || task.schema) {
+    const o = rec.output || {};
+    const miss = (task.required || []).filter((k) => !(k in o));
+    m.verified = miss.length === 0;
+    if (miss.length) {
+      rec.status = "error"; rec.error = { code: "schema_invalid", message: "missing " + miss.join(",") };
+    } else {
+      const check = validateOutput(task, o);
+      if (!check.ok) {
+        rec.status = "error";
+        rec.error = { code: "output_invalid", message: check.errors.map((x) => x.message).join("；"), details: check.errors };
+        m.verified = false;
+      }
+    }
+    rec.meta = m;
+    return rec;
+  }
+  const t = (rec.output && rec.output.text) || "";
+  const check = validateOutput(task, { text: t });
+  m.verified = t.length > 10 && check.ok;
+  if (!m.verified) {
+    rec.status = "error";
+    rec.error = t.length <= 10
+      ? { code: "empty_output" }
+      : { code: "output_invalid", message: check.errors.map((x) => x.message).join("；"), details: check.errors };
+  }
+  rec.meta = m;
+  return rec;
+}
+
+function summarize(rows) {
+  const byKind = {};
+  const errors = {};
+  let ok = 0, err = 0, tok = 0, genMs = 0, qualifierRisk = 0;
+  for (const { task, rec } of rows) {
+    byKind[task.kind] = byKind[task.kind] || { ok: 0, error: 0 };
+    if (rec.status === "ok") {
+      ok++; byKind[task.kind].ok++;
+      tok += (rec.meta && rec.meta.eval_tokens) || 0;
+      genMs += (rec.meta && rec.meta.eval_ms) || 0;
+      if (rec.meta && rec.meta.qualifier_risk && rec.meta.qualifier_risk.risk) qualifierRisk++;
+    } else {
+      err++; byKind[task.kind].error++;
+      const c = (rec.error && rec.error.code) || "error";
+      errors[c] = (errors[c] || 0) + 1;
+    }
+  }
+  return { total: rows.length, ok, error: err, byKind, errors, eval_tokens: tok,
+    qualifier_risk: qualifierRisk,
+    avg_tok_per_s: genMs ? Number((tok / (genMs / 1000)).toFixed(1)) : null };
+}
+
+function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fallback) {
+  const L = [];
+  L.push("# 批量压测报告");
+  L.push("");
+  L.push("生成于 " + new Date().toISOString() + "，总耗时 " + Math.round(elapsedMs / 1000) + " 秒。");
+  L.push("");
+  L.push("## 总览");
+  L.push("");
+  L.push("| 项 | 值 |");
+  L.push("|---|---|");
+  L.push("| 任务数 | " + stats.total + " |");
+  L.push("| 成功 | " + stats.ok + " |");
+  L.push("| 失败 | " + stats.error + " |");
+  L.push("| 成功率 | " + (stats.total ? ((stats.ok / stats.total) * 100).toFixed(2) : "0") + "% |");
+  L.push("| 平均生成速度 | " + (stats.avg_tok_per_s || "?") + " tok/s |");
+  L.push("| 切块长文 | " + merges.length + " |");
+  L.push("| 限定词风险标记 | " + stats.qualifier_risk + " 条 |");
+  L.push("");
+  L.push("## 分类");
+  L.push("");
+  L.push("| kind | ok | error |");
+  L.push("|---|---|---|");
+  for (const k of Object.keys(stats.byKind)) L.push("| " + k + " | " + stats.byKind[k].ok + " | " + stats.byKind[k].error + " |");
+  L.push("");
+  if (Object.keys(stats.errors).length) {
+    L.push("## 错误码");
+    L.push("");
+    for (const c of Object.keys(stats.errors)) L.push("- " + c + ": " + stats.errors[c]);
+    L.push("");
+  }
+  L.push("云端补位队列: " + (fallback ? fallback.length : 0) + " 条" + (fallback && fallback.length ? "（见 fallback.jsonl）" : ""));
+  L.push("");
+  if (normal) L.push("正常批: ok=" + normal.ok + " error=" + normal.error + " skipped=" + normal.skipped + " switches=" + normal.switch_count + " elapsed=" + Math.round(normal.elapsed_ms / 1000) + "s");
+  if (chunks) L.push("切块批: ok=" + chunks.ok + " error=" + chunks.error + " switches=" + chunks.switch_count);
+  L.push("");
+  L.push("## 抽检样本（" + spot.length + " 条）");
+  L.push("");
+  for (const { task, rec } of spot) {
+    L.push("### " + task.id + " (" + task.kind + ")");
+    L.push("");
+    L.push("- 输入摘要: " + (task._excerpt || "略"));
+    L.push("- 输出: " + JSON.stringify(rec.output || {}).slice(0, 220));
+    L.push("");
+  }
+  L.push("## 说明");
+  L.push("");
+  L.push("- 失败判定：schema 缺字段、输出超过长度上限、embedding 维度不符、文本过短、worker 错误码。");
+  L.push("- 抽检只证明能出东西，不证明语义正确；语义需人工看样本。");
+  L.push("- 超长任务先切块再 map-reduce，块级结果合并后写回原 id。");
+  return L.join("\n");
+}
+
+main().catch((e) => { console.error("fatal", e); process.exit(2); });

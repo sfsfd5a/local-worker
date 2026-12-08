@@ -1,0 +1,8 @@
+out*/
+in/
+tasks-batch.jsonl
+node_modules/
+*.tmp-*
+*.log
+.DS_Store
+work/

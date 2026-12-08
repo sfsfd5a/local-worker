@@ -1,0 +1,529 @@
+#!/usr/bin/env node
+/**
+ * worker.mjs - 把 Ollama 本地模型当成批量工人。
+ * 任务契约与 CLI 说明见 README.md 和 docs/workflow.md。
+ *
+ * 用法: node worker.mjs [--root .] [--tasks tasks.jsonl] [--out out]
+ *                       [--force] [--dry] [--limit N] [--timeout ms]
+ */
+import fs from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import { OVERHEAD, estTokens, qualifierRisk, validateOutput, withQualifierRule } from "./contracts.mjs";
+
+const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
+
+const RETRYABLE = new Set(["http_429", "http_500", "http_502", "http_503", "network"]);
+const taskEma = new Map();
+
+function parseArgs(argv) {
+  const out = { root: ".", tasks: "tasks.jsonl", out: "out", timeout: 0, timeoutFactor: 3, limit: 0 };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--force") out.force = true;
+    else if (a === "--dry") out.dry = true;
+    else if (a === "--root") out.root = argv[++i];
+    else if (a === "--tasks") out.tasks = argv[++i];
+    else if (a === "--out") out.out = argv[++i];
+    else if (a === "--limit") out.limit = Number(argv[++i]);
+    else if (a === "--timeout") out.timeout = Number(argv[++i]);
+    else if (a === "--timeout-factor") out.timeoutFactor = Number(argv[++i]);
+    else if (a === "--trust-existing") out.trustExisting = true;
+    else if (a === "--ids") out.ids = String(argv[++i]).split(",").filter(Boolean);
+    else if (a === "--no-clean-switch") out.noCleanSwitch = true;
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const ROOT = path.resolve(args.root);
+const TASKS_FILE = path.resolve(ROOT, args.tasks);
+const OUT_DIR = path.resolve(ROOT, args.out);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function sha1(s) {
+  return crypto.createHash("sha1").update(s).digest("hex");
+}
+
+function mkErr(code, message, extra) {
+  const e = new Error(message);
+  e.code = code;
+  if (extra) Object.assign(e, extra);
+  e.retryable = RETRYABLE.has(code) || /out of memory|failed to allocate|ECONNRESET|ECONNREFUSED|fetch failed/i.test(message);
+  return e;
+}
+
+async function atomicWrite(file, data) {
+  const tmp = file + ".tmp-" + process.pid;
+  await fs.writeFile(tmp, data, "utf8");
+  await fs.rename(tmp, file);
+}
+
+const modelCache = new Map();
+
+async function modelInfo(model) {
+  if (modelCache.has(model)) return modelCache.get(model);
+  const res = await fetch(OLLAMA + "/api/show", { method: "POST", body: JSON.stringify({ model }) });
+  if (!res.ok) throw mkErr("model_missing", "model not found: " + model + " (HTTP " + res.status + ")");
+  const j = await res.json();
+  let numCtx = null, native = null;
+  for (const line of String(j.parameters || "").split("\n")) {
+    const m = /^num_ctx\s+(\d+)/.exec(line.trim());
+    if (m) numCtx = Number(m[1]);
+  }
+  for (const k of Object.keys(j.model_info || {})) {
+    if (k.endsWith(".context_length") && typeof j.model_info[k] === "number") native = j.model_info[k];
+  }
+  const info = { ctx: numCtx || native || 4096, overhead: OVERHEAD[model] || 80 };
+  modelCache.set(model, info);
+  return info;
+}
+
+function precheck(task, text, info) {
+  const ctx = task.num_ctx || info.ctx;
+  const budget = task.params?.num_predict || defaultNumPredict(task, ctx);
+  const need = estTokens(text) + estTokens(withQualifierRule(task, task.system || "")) + info.overhead + budget;
+  if (need > ctx * 0.9) {
+    throw mkErr("context_overflow", "预检超限: need~" + need + " ctx=" + ctx, { needed: need, available: ctx });
+  }
+}
+
+function defaultNumPredict(task, ctx) {
+  if (task.kind === "review" || task.kind === "patch") return Math.min(1536, Math.floor(ctx * 0.35));
+  return Math.min(1024, Math.floor(ctx * 0.3));
+}
+
+async function chat(task, text, info, timeoutMs) {
+  const emaKey = task.model + "|" + task.kind;
+  const ctx = task.num_ctx || info.ctx;
+  const body = {
+    model: task.model,
+    stream: false,
+    messages: [],
+    options: {
+      num_ctx: ctx,
+      num_predict: task.params?.num_predict || defaultNumPredict(task, ctx),
+      temperature: task.params?.temperature ?? 0,
+      seed: task.params?.seed ?? 42,
+    },
+  };
+  if (task.think !== undefined) body.think = task.think;
+  if (task.format === "json" || task.schema) body.format = task.schema || "json";
+  const system = withQualifierRule(task, task.retrySystem || task.system || "");
+  if (system) body.messages.push({ role: "system", content: system });
+  body.messages.push({ role: "user", content: task.retryText || text });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const t0 = Date.now();
+  try {
+    const res = await fetch(OLLAMA + "/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    let j;
+    try {
+      j = await res.json();
+    } catch (e) {
+      throw mkErr("invalid_json_response", "HTTP " + res.status + " 非 JSON 响应");
+    }
+    if (!res.ok) {
+      const msg = (j && j.error) || "HTTP " + res.status;
+      const m = /request \((\d+) tokens\).*?\((\d+) tokens\)/.exec(msg);
+      if (m) throw mkErr("context_overflow", msg, { needed: Number(m[1]), available: Number(m[2]) });
+      throw mkErr("http_" + res.status, msg);
+    }
+    return { j, ms: Date.now() - t0, body };
+  } catch (e) {
+    if (e.name === "AbortError" || e.name === "TimeoutError") {
+      const te = mkErr("timeout", "任务超时 " + timeoutMs + "ms（基线 " + emaKey + "=" + (taskEma.get(emaKey) || "unknown") + "ms × " + args.timeoutFactor + "）");
+      te.timeout_ms = timeoutMs;
+      throw te;
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function stripFences(s) {
+  const t = String(s).trim();
+  const m = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(t);
+  return m ? m[1] : t;
+}
+
+function checkRequired(parsed, required, taskId) {
+  if (!Array.isArray(required) || required.length === 0) return;
+  const missing = required.filter((k) => !(k in parsed));
+  if (missing.length) {
+    throw mkErr("schema_invalid", "缺少字段: " + missing.join(",") + " (task " + taskId + ")");
+  }
+}
+
+function assertOutput(task, output) {
+  const check = validateOutput(task, output);
+  if (check.ok) return;
+  const err = mkErr("output_invalid", check.errors.map((x) => x.message).join("；"));
+  err.details = check.errors;
+  err.output = output;
+  throw err;
+}
+
+function retryFor(task, e, hardLength = false) {
+  const detail = (e.details || []).map((x) => x.message).join("；");
+  const prev = e.output;
+  if (task.kind === "rewrite" && prev && typeof prev.text === "string") {
+    return {
+      system: hardLength
+        ? "你只做压缩编辑：严格把输出压到 110 个字符以内，必须不超过 150 字；只输出压缩后的正文，不要标题、解释或前后缀。"
+        : "你只做压缩编辑：把用户给的文字压到 110 个字符以内（必须给 150 字上限留出余量），保留原意、事实和限定词，只输出压缩后的正文，不要标题、解释或前后缀。",
+      text: "请压缩下面这段文字：\n\n" + prev.text,
+    };
+  }
+  if (task.kind === "summary" && prev && typeof prev.summary === "string") {
+    return {
+      system: "你只修复 JSON：points 必须是 2–5 个独立字符串，每条不超过 80 字；不得用字面量 ','、换行或嵌套 JSON 把多条拼进同一项；summary 压到 50 个字符以内（给 60 字上限留余量）。只输出完整 JSON，不要解释。",
+      text: JSON.stringify(prev),
+    };
+  }
+  return {
+    system: "你只做压缩编辑：严格把输出压到任务要求的长度以内，不要解释。",
+    text: "请压缩下面这段输出：\n\n" + (prev ? JSON.stringify(prev) : detail),
+  };
+}
+
+function outputText(output) {
+  if (output && typeof output.text === "string") return output.text;
+  if (output && typeof output.summary === "string") return output.summary + "\n" + (output.points || []).join("\n");
+  return JSON.stringify(output ?? {});
+}
+
+function buildResult(task, inputText, r, attempts) {
+  const j = r.j;
+  const content = String(j.message?.content ?? "");
+  const reasoning = String(j.message?.thinking ?? "");
+  const meta = {
+    attempts: attempts,
+    time_ms: r.ms,
+    load_ms: Math.round((j.load_duration || 0) / 1e6),
+    prefill_ms: Math.round((j.prompt_eval_duration || 0) / 1e6),
+    eval_ms: Math.round((j.eval_duration || 0) / 1e6),
+    prompt_tokens: j.prompt_eval_count || 0,
+    eval_tokens: j.eval_count || 0,
+    tok_per_s: j.eval_duration ? Number((j.eval_count / (j.eval_duration / 1e9)).toFixed(1)) : null,
+    reasoning_chars: reasoning.length,
+    done_reason: j.done_reason || null,
+    truncated: (j.done_reason || "") === "length",
+  };
+  if (!content.trim() && task.kind !== "embed") {
+    const e = mkErr("empty_content", "content 为空（思考吃满或输出被截断），reasoning_chars=" + reasoning.length);
+    e.truncated = meta.truncated; e.eval_tokens = meta.eval_tokens;
+    throw e;
+  }
+  if (task.format === "json" || task.schema) {
+    let parsed;
+    try {
+      parsed = JSON.parse(stripFences(content));
+    } catch (e) {
+      const err = mkErr("schema_invalid", "输出不是合法 JSON: " + content.slice(0, 120));
+      err.truncated = meta.truncated; err.eval_tokens = meta.eval_tokens;
+      throw err;
+    }
+    checkRequired(parsed, task.required, task.id);
+    assertOutput(task, parsed);
+    meta.qualifier_risk = qualifierRisk(inputText, outputText(parsed));
+    return { output: parsed, meta };
+  }
+  const output = { text: content.trim() };
+  assertOutput(task, output);
+  meta.qualifier_risk = qualifierRisk(inputText, outputText(output));
+  return { output, meta };
+}
+
+async function runChatTask(task) {
+  const inputText = await fs.readFile(path.resolve(ROOT, task.input), "utf8");
+  const info = await modelInfo(task.model);
+  precheck(task, inputText, info);
+  const ctx = task.num_ctx || info.ctx;
+  const promptEst = estTokens(inputText) + estTokens(withQualifierRule(task, task.system || "")) + info.overhead;
+  let budget = task.params?.num_predict || defaultNumPredict(task, ctx);
+  let think = task.think;
+  let retry = null;
+  let last;
+  let hardFinal = false;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const emaKey = task.model + "|" + task.kind;
+    const ema = taskEma.get(emaKey);
+    // 下限跟随输出预算：900 tok 的合并任务至少 22.5s，避免被快任务拉低的 EMA 误杀。
+    const floorMs = Math.min(60000, Math.max(10000, Math.round(budget * 25)));
+    const timeoutMs = args.timeout
+      || (ema ? Math.min(600000, Math.max(floorMs, Math.round(ema * args.timeoutFactor + 3000)))
+               : Math.min(180000, Math.max(120000, 90000 + budget * 20)));
+    const trial = { ...task, think,
+      preserveQualifiers: hardFinal ? false : task.preserveQualifiers,
+      retrySystem: retry ? retry.system : undefined,
+      retryText: retry ? retry.text : undefined,
+      params: { ...(task.params || {}), num_predict: budget } };
+    try {
+      const r = await chat(trial, inputText, info, timeoutMs);
+      const { output, meta } = buildResult(trial, inputText, r, attempt);
+      meta.timeout_ms = timeoutMs;
+      const core = Math.max(200, meta.time_ms - (meta.load_ms || 0));
+      const prev = taskEma.get(emaKey);
+      taskEma.set(emaKey, prev ? Math.round(prev * 0.7 + core * 0.3) : core);
+      return { task, inputText, output, meta };
+    } catch (e) {
+      last = e;
+      e.attempts = attempt;
+      const tooLong = e.code === "output_invalid";
+      if (!tooLong) retry = null;
+      const over = e.code === "empty_content" || e.code === "schema_invalid";
+      const ceiling = Math.floor(ctx * 0.9) - promptEst - 64;
+      if (tooLong && attempt < 4) {
+        // 长度超限主要靠纠正指令；gpt-oss 的思考会吃掉预算，给足输出空间再重试。
+        // 第 4 次是"长度硬兜底"：关闭限定词注入，先保证不超过上限；风险由报告标记。
+        hardFinal = attempt === 3;
+        retry = retryFor(task, e, hardFinal);
+        budget = Math.max(budget, Math.min(1600, ceiling));
+        continue;
+      }
+      if (over && attempt < 3 && ceiling > budget) {
+        budget = Math.min(Math.max(budget * 2, 1024), ceiling);
+        if (think === false) think = "low";
+        continue;
+      }
+      if (!e.retryable || attempt === 3) break;
+      await sleep(1200 * attempt);
+    }
+  }
+  throw last;
+}
+
+async function runEmbeds(tasks) {
+  const results = [];
+  const batches = [];
+  for (let i = 0; i < tasks.length; i += 32) batches.push(tasks.slice(i, i + 32));
+  for (const batch of batches) {
+    const texts = [];
+    for (const t of batch) texts.push(await fs.readFile(path.resolve(ROOT, t.input), "utf8"));
+    const t0 = Date.now();
+    const res = await fetch(OLLAMA + "/api/embed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: batch[0].model, input: texts }),
+    });
+    const j = await res.json();
+    if (!res.ok) throw mkErr("http_" + res.status, String(j.error || res.status));
+    const per = (Date.now() - t0) / batch.length;
+    batch.forEach((task, i) => {
+      results.push({
+        task,
+        output: { vector: j.embeddings[i], dim: j.embeddings[i].length, model: task.model },
+        meta: { time_ms: Math.round(per), tok_per_s: null, prompt_tokens: 0, eval_tokens: 0 },
+      });
+    });
+  }
+  return results;
+}
+
+async function reconcileFallback() {
+  const p = path.join(OUT_DIR, "fallback.jsonl");
+  let txt;
+  try { txt = await fs.readFile(p, "utf8"); } catch { return; }
+  const entries = [];
+  for (const line of txt.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { entries.push(JSON.parse(line)); } catch { /* 坏行丢弃 */ }
+  }
+  const keep = [], resolved = [];
+  for (const e of entries) {
+    const rec = await readJson(path.join(OUT_DIR, e.id + ".json"));
+    if (rec && rec.status === "ok") resolved.push(e); else keep.push(e);
+  }
+  if (!resolved.length) return;
+  await fs.appendFile(path.join(OUT_DIR, "fallback-resolved.jsonl"),
+    resolved.map((x) => JSON.stringify(Object.assign({}, x, { resolved_at: new Date().toISOString() }))).join("\n") + "\n", "utf8");
+  await atomicWrite(p, keep.map((x) => JSON.stringify(x)).join("\n") + (keep.length ? "\n" : ""));
+  console.log("[fallback] resolved " + resolved.length + ", remaining " + keep.length);
+}
+
+async function main() {
+  await fs.mkdir(OUT_DIR, { recursive: true });
+  await reconcileFallback();
+  const raw = await fs.readFile(TASKS_FILE, "utf8");
+  const tasks = [];
+  const badLines = [];
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const t = JSON.parse(line);
+      if (!t.id || !t.model || !t.input) throw new Error("缺少 id/model/input");
+      tasks.push(t);
+    } catch (e) {
+      badLines.push({ line: i + 1, error: String(e.message) });
+    }
+  }
+  if (badLines.length) console.log("[warn] 跳过 " + badLines.length + " 行坏任务: " + JSON.stringify(badLines));
+  let selected = args.limit ? tasks.slice(0, args.limit) : tasks;
+  if (args.ids && args.ids.length) selected = selected.filter((t) => args.ids.includes(t.id));
+
+  // 分组：embed 最后；其余按模型名，组内按估算 token 升序
+  const groups = new Map();
+  for (const t of selected) {
+    const key = t.kind === "embed" ? "__embed__" : t.model;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(t);
+  }
+  const order = [...groups.keys()].sort((a, b) => {
+    if (a === "__embed__") return 1;
+    if (b === "__embed__") return -1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+
+  const startedAt = new Date();
+  const summary = { started: startedAt.toISOString(), ok: 0, error: 0, skipped: 0, tasks: selected.length, models: {}, bad_lines: badLines };
+  const switchLog = [];
+  let currentModel = null;
+
+  for (const key of order) {
+    const group = groups.get(key);
+    if (key === "__embed__") {
+      const todo = [];
+      for (const t of group) {
+        const p = path.join(OUT_DIR, t.id + ".json");
+        if (!args.force && (await exists(p))) { summary.skipped++; continue; }
+        todo.push(t);
+      }
+      if (!todo.length) continue;
+      if (args.dry) { console.log("[dry] embed batch: " + todo.length); continue; }
+      console.log("[embed] " + todo.length + " 条 -> " + todo[0].model);
+      try {
+        const rs = await runEmbeds(todo);
+        for (const r of rs) {
+          const err = await writeResult(r.task, r.output, r.meta, null);
+          if (err) summary.error++; else summary.ok++;
+        }
+      } catch (e) {
+        console.log("[embed][失败] " + e.message);
+        for (const t of todo) { await writeError(t, e, 1); summary.error++; }
+      }
+      continue;
+    }
+
+    // 组内预热排序：估算 token 升序，短任务先出结果
+    for (const t of group) {
+      try { t.__est = estTokens(await fs.readFile(path.resolve(ROOT, t.input), "utf8")); }
+      catch { t.__est = 0; }
+    }
+    group.sort((a, b) => a.__est - b.__est);
+
+    const m = summary.models[key] || (summary.models[key] = { tasks: 0, ok: 0, error: 0, skipped: 0, load_ms: 0, total_ms: 0, eval_tokens: 0 });
+    if (currentModel !== key) {
+      if (currentModel && !args.noCleanSwitch && !args.dry) {
+        const tUnload = Date.now();
+        try {
+          await fetch(OLLAMA + "/api/generate", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: currentModel, keep_alive: 0 }),
+          });
+          console.log("[switch] unload " + currentModel + " " + (Date.now() - tUnload) + "ms -> " + key);
+        } catch (e) { console.log("[switch] unload failed: " + e.message); }
+      }
+      switchLog.push(key); currentModel = key;
+    }
+    console.log("\n[model] " + key + " (" + group.length + " 条)");
+
+    for (const task of group) {
+      const p = path.join(OUT_DIR, task.id + ".json");
+      const inputText = await fs.readFile(path.resolve(ROOT, task.input), "utf8").catch(() => null);
+      if (!inputText) {
+        console.log("[skip] " + task.id + " 输入文件缺失: " + task.input);
+        await writeError(task, mkErr("input_missing", "缺少输入文件 " + task.input), 0);
+        summary.error++; m.error++; m.tasks++; continue;
+      }
+      const sha = sha1(inputText);
+      task.__sha = sha;
+      if (!args.force) {
+        const prev = await readJson(p);
+        if (prev && prev.status === "ok" && (args.trustExisting || prev.input_sha1 === sha)) {
+          console.log("[resume] " + task.id);
+          summary.skipped++; m.skipped++; m.tasks++; continue;
+        }
+      }
+      if (args.dry) {
+        const info = await modelInfo(task.model).catch(() => null);
+        try { if (info) precheck(task, inputText, info); console.log("[dry ok] " + task.id); }
+        catch (e) { console.log("[dry fail] " + task.id + " " + e.message); summary.error++; }
+        m.tasks++;
+        continue;
+      }
+      m.tasks++;
+      const t0 = Date.now();
+      try {
+        const r = await runChatTask(task);
+        const meta = Object.assign({}, r.meta, { time_ms: Date.now() - t0 });
+        await writeResult(task, r.output, meta, null);
+        summary.ok++; m.ok++;
+        m.load_ms += meta.load_ms || 0;
+        m.total_ms += meta.time_ms;
+        m.eval_tokens += meta.eval_tokens || 0;
+        console.log("[ok] " + task.id + " " + meta.time_ms + "ms " + (meta.tok_per_s || "?") + " tok/s" +
+          (meta.load_ms > 500 ? " load=" + meta.load_ms + "ms" : "") + (meta.truncated ? " [TRUNCATED]" : ""));
+      } catch (e) {
+        summary.error++; m.error++;
+        m.total_ms += Date.now() - t0;
+        await writeError(task, e, e.attempts || 1);
+        console.log("[fail] " + task.id + " [" + (e.code || "error") + "] " + e.message);
+      }
+    }
+  }
+
+  summary.finished = new Date().toISOString();
+  summary.elapsed_ms = Date.now() - startedAt.getTime();
+  summary.switch_count = Math.max(0, switchLog.length - 1);
+  summary.model_order = switchLog;
+  await atomicWrite(path.join(OUT_DIR, "run-summary.json"), JSON.stringify(summary, null, 2));
+  console.log("\n=== summary ===");
+  console.log(JSON.stringify({ ok: summary.ok, error: summary.error, skipped: summary.skipped,
+    elapsed_s: Math.round(summary.elapsed_ms / 1000), switches: summary.switch_count }, null, 2));
+  for (const k of Object.keys(summary.models)) {
+    const v = summary.models[k];
+    console.log(k + ": ok=" + v.ok + " err=" + v.error + " skip=" + v.skipped +
+      " avg=" + (v.ok ? Math.round(v.total_ms / v.ok) + "ms" : "-") +
+      " load=" + v.load_ms + "ms");
+  }
+  if (summary.error > 0) process.exitCode = 1;
+}
+
+async function exists(p) {
+  try { await fs.access(p); return true; } catch { return false; }
+}
+
+async function readJson(p) {
+  try { return JSON.parse(await fs.readFile(p, "utf8")); } catch { return null; }
+}
+
+async function writeResult(task, output, meta, err) {
+  const res = { id: task.id, kind: task.kind, status: "ok", model: task.model,
+    input_sha1: task.__sha || null, output, meta };
+  await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
+}
+
+async function writeError(task, e, attempts) {
+  const res = { id: task.id, kind: task.kind, status: "error", model: task.model,
+    error: { code: e.code || "error", message: String(e.message || e),
+      needed: e.needed ?? null, available: e.available ?? null, timeout_ms: e.timeout_ms ?? null,
+      retryable: !!e.retryable, details: e.details ?? null,
+      truncated: e.truncated ?? null, eval_tokens: e.eval_tokens ?? null },
+    meta: { attempts } };
+  await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
+}
+
+const isDirect = process.argv[1] && /worker\.mjs$/.test(process.argv[1]);
+if (isDirect) main().catch((e) => { console.error("fatal: " + (e && e.stack || e)); process.exit(2); });
+export { main };

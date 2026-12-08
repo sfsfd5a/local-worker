@@ -1,0 +1,24 @@
+{
+  "name": "local-worker",
+  "version": "0.2.1",
+  "description": "Run Ollama local models as batch workers: preflight, chunk, group, validate, resume, and hand long-tail failures to a cloud fallback.",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ollama",
+    "local-llm",
+    "batch-processing",
+    "summarization",
+    "translation",
+    "embedding"
+  ],
+  "scripts": {
+    "demo": "node src/orchestrator.mjs --tasks tasks.example.jsonl --out out-demo",
+    "stress": "node src/setup-batch.mjs && node src/orchestrator.mjs --tasks tasks-batch.jsonl --out out-batch",
+    "check": "node --check src/contracts.mjs && node --check src/worker.mjs && node --check src/orchestrator.mjs && node --check src/setup-batch.mjs",
+    "test": "node test/contracts.test.mjs"
+  },
+  "license": "MIT"
+}

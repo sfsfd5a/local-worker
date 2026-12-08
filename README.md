@@ -1,0 +1,242 @@
+# local-worker
+
+**把 Ollama 本地模型当作批量工人，而不是 agent。**
+
+local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它不运行 agent 循环，不维护对话历史，也不把整段上下文反复发给模型；它只负责把一批机械任务可靠地跑完。
+
+适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位，而不是让本地模型硬扛。
+
+## 为什么需要它
+
+本地模型的短板不是“不够聪明”，而是上下文窗口小、冷启动慢、长任务容易超时。直接把它塞进 agent 循环，会遇到两个问题：
+
+- agent 的一次请求可能达到数万甚至数十万 token，4k/8k/16k 的本地窗口直接 400；
+- 即使塞得下，每轮重发历史也会把延迟放大到分钟级。
+
+批处理不需要这些。任务之间没有依赖，提示词固定，结果可以结构化校验。local-worker 把工程问题集中在四件事上：**不超限、不空转、可恢复、可验收**。
+
+## 特性
+
+- **请求前预检**：正文、system、模板基座和输出预算一起估算；超限直接切块，不先发一次等 400。
+- **map-reduce 切块**：超长文本按预算留余量切开，逐块处理，再合并成最终结果。
+- **按模型分组**：同一模型的任务连续执行，减少显存换入换出；嵌入任务单独分组。
+- **动态超时**：按 `model|kind` 维护指数滑动平均，阈值随输出预算调整，并剥离冷加载时间。
+- **结构化输出**：支持 Ollama 的 `format:"json"` 和 JSON Schema，校验必填字段、长度、points 结构。
+- **限定词风险标记**：rewrite/summary 注入“保留可能、通常、条件”的规则，并在 `meta.qualifier_risk` 中标记可疑输出。
+- **断点续跑**：按输入内容的 SHA-1 判断是否已处理；中断后直接重跑即可。
+- **补位队列**：失败任务写入 `fallback.jsonl`，由外部云端补齐；补位不是隐藏的重试。
+- **零运行时依赖**：只用 Node.js 标准库和 Ollama HTTP API。
+
+## 要求
+
+- Node.js **18 或更高**。
+- 一个正在运行的 [Ollama](https://ollama.com/) 服务。
+- 至少一个 chat 模型；如果跑嵌入任务，再准备一个 embedding 模型。
+- 不需要 `npm install`，仓库没有运行时依赖。
+
+参考环境是一台 12GB 显存的 Windows 笔记本，使用 `gpt-oss-20b:4k`、`qwen2.5-coder:14b-16k` 和 `bge-m3:latest`。更小的模型也能跑，改任务里的 `model` 即可。
+
+## 快速开始
+
+先确认模型名：
+
+```bash
+ollama list
+```
+
+把 `tasks.example.jsonl` 里的 `model` 改成你本机已有的模型，然后跑三条示例任务：
+
+```bash
+node src/orchestrator.mjs --tasks tasks.example.jsonl --out out-demo
+```
+
+看结果：
+
+```bash
+cat out-demo/report.md
+```
+
+首次运行需要加载模型，几十秒属于正常。示例包含摘要、翻译和嵌入各一条；嵌入结果会比较大，这是向量本身的大小。
+
+> 路径含非 ASCII 字符（例如中文目录）时，用 `node src/...` 直接调用。部分 Node 版本的 `npm run` / `node --run` 在非 ASCII 路径下找不到 `package.json`。
+
+### 跑 200 条压力集
+
+仓库自带一个生成器，会创建 200 条混合任务（摘要 80、翻译 20、改写 20、代码审查 60、嵌入 20），其中 6 篇是刻意放大的长文：
+
+```bash
+node src/setup-batch.mjs
+node src/worker.mjs --tasks tasks-batch.jsonl --out out-batch --dry
+node src/orchestrator.mjs --tasks tasks-batch.jsonl --out out-batch
+```
+
+空跑（`--dry`）不会加载模型，只打印预估结果。6 篇长文会显示 `[dry fail]`，这是预期的：orchestrator 会在正式运行时先切块。
+
+模型名不同时用环境变量覆盖，不要改代码：
+
+```bash
+MODEL_TEXT=your-chat-model \
+MODEL_CODE=your-code-model \
+MODEL_EMBED=your-embed-model \
+node src/setup-batch.mjs
+```
+
+## 它如何工作
+
+```text
+tasks.jsonl
+   │
+   ▼
+预检 ──► 超限? ──是──► 切块（map）──► 逐块执行 ──► 合并（reduce）
+   │                                                        │
+   否                                                       ▼
+   └──────────────────────────────► 执行 ──► 校验 ──► out/<id>.json
+                                                   │
+                                                   └──► report.md / report.json
+                                                   └──► fallback.jsonl
+```
+
+1. **预检**：估算 `正文 + system + 模板基座 + 输出预算`。超过上下文就标记 `context_overflow`，不发送请求。
+2. **切块**：长文按预算的 0.92 切开。块级摘要暂时关闭长度校验，只校验合并后的成品。
+3. **分组**：按模型聚合同类任务。12GB 显存通常放不下两个 10GB 模型，分组能把切换次数从“任务数”降到“模型数”。
+4. **执行与超时**：通过 Ollama 原生 `/api/chat` 调用；超时阈值按 `model|kind` 的 EMA 动态调整，冷加载时间不计入核心耗时。
+5. **校验与补位**：检查 JSON、必填字段、长度和 points 结构。不可重试的失败写入 `fallback.jsonl`；已成功的任务按输入 SHA-1 跳过。
+
+## 任务契约
+
+`tasks.jsonl` 一行一条任务：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `id` | 是 | 唯一标识，决定输出文件名 `out/<id>.json` |
+| `kind` | 是 | `summary` / `translate` / `rewrite` / `review` / `embed` 等；只影响默认预算和分组，不会自动生成提示词 |
+| `model` | 是 | Ollama 模型名，必须与 `ollama list` 一致 |
+| `input` | 是 | 相对仓库根目录的输入文件路径 |
+| `system` | 否 | 任务指令。**提示词必须写在这里**，kind 不会替你生成 |
+| `format` / `schema` | 否 | `"json"` 或 JSON Schema，启用结构化输出 |
+| `required` | 否 | 必填字段列表；缺失判失败 |
+| `limits` | 否 | 覆盖默认输出上限，例如 `{"summary":80}`；`null` 关闭该 kind 的长度校验 |
+| `params` | 否 | `num_predict` / `temperature` / `seed` |
+| `think` | 否 | `false` / `"low"` / `"high"`；gpt-oss 建议 `"low"` |
+| `num_ctx` | 否 | 覆盖模型默认上下文窗口 |
+
+示例：
+
+```json
+{"id":"ex-summary","kind":"summary","model":"gpt-oss-20b:4k","input":"examples/summary.txt","system":"你是技术编辑。用 60 字以内概括正文，并给出 2-5 条要点。只输出 JSON。","format":"json","schema":{"type":"object","properties":{"summary":{"type":"string"},"points":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":5}},"required":["summary","points"],"additionalProperties":false},"required":["summary","points"],"params":{"num_predict":600,"temperature":0},"think":"low"}
+```
+
+成功结果：
+
+```json
+{"id":"ex-summary","kind":"summary","status":"ok","model":"gpt-oss-20b:4k","input_sha1":"…","output":{"summary":"…","points":["…"]},"meta":{"attempts":1,"time_ms":2912,"tok_per_s":46.1}}
+```
+
+失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`json_invalid`、`input_missing`）以及 `needed` / `available`。
+
+## 补位：把长尾交给云端
+
+orchestrator **不会**自己调用云端。它只把失败任务写进 `out-batch/fallback.jsonl`。补位是一个显式的外部动作，这样“本地优先”才不会被悄悄替换成“云端优先”。
+
+最小流程：
+
+1. 读 `out-batch/report.md` 的 summary、failures 和 fallback 三节；
+2. 用任意 OpenAI 兼容接口按原 `system` / `schema` / `required` 生成结果，写到 `out-batch/<id>.json`，并写入正确的 `input_sha1`；
+3. 用 worker 收口：
+
+```bash
+node src/worker.mjs --tasks tasks-batch.jsonl --out out-batch --trust-existing
+```
+
+仓库提供了一个可运行的骨架：
+
+```bash
+CLOUD_BASE_URL=https://api.example.com/v1 \
+CLOUD_API_KEY=sk-… \
+CLOUD_MODEL=your-model \
+node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batch
+```
+
+> `--trust-existing` 会信任任何 `status:"ok"` 的既有结果，不校验 `input_sha1`。只应在“确认结果来自补位端”时使用；日常重跑不要加这个参数。
+
+补位应该是长尾，不是常态。如果 fallback 占比超过 10%，先检查预检、模型选择和超时配置，而不是直接加大云端配额。
+
+## 两个调参建议
+
+来自实际任务的观察，不是通用结论：
+
+- **专业文本可能被“复述”而不是改写**。150 字硬约束下，模型有时会为了不超长而直接照抄原句。需要深度改写时，在 `system` 里明确加一句：“必须大幅调整句式结构，不要照抄原句。”
+- **summary 的硬约束可能逼出“拼接要点”**。60 字上限下，模型可能为了凑字数把多条要点塞进一句。长文摘要建议把 `limits.summary` 放宽到 80 左右，例如 `"limits":{"summary":80}`；或者在 `system` 里写“不要为凑字数拼接要点，宁可少写”。
+
+## 参考结果
+
+在一台 12GB 显存的 Windows 笔记本、Ollama 0.40.21 上：
+
+| 场景 | 结果 |
+|---|---|
+| 200 条混合压力集 | 200/200，541 秒，71.2 tok/s，模型切换 1 次，0 条补位 |
+| 25 条长度/限定词回归 | 25/25，88 秒，89.8 tok/s，0 条补位；`qualifier_risk` 2/25 |
+| 3 条示例任务 | 3/3，约 14–31 秒（取决于是否冷启动） |
+
+> 口径提示：200 条压力集对应 0.2.0 时期的两段 rewrite 输入；25 条回归对应 0.2.1 的单主题输入。两套任务集不同，成功率与耗时不可直接横比。
+
+这些数字表示请求成功、JSON 可解析、必填字段齐全，**不表示语义质量合格**。模型、量化、显存、供电状态都会改变结果；复现前请记录 `ollama --version` 和模型 digest。详细方法、token 比例、接口坑和动态超时公式见 [docs/benchmarks.md](docs/benchmarks.md)。
+
+## 边界与已知限制
+
+- **只适配 Ollama 原生 `/api/chat`**。走 `/v1/chat/completions` 会丢失 `num_ctx`。
+- **单机、单进程、单并发**。没有测试多用户并发、多卡和 Linux/macOS；参考环境是 Windows。
+- **不做语义验收**。结构校验能自动化，摘要是否准确、翻译是否地道、改写是否保留原意，仍需要人工抽检。
+- **两套基准不可直接横比**。200 条压力集使用 0.2.0 时期的两段 rewrite 输入，25 条回归使用 0.2.1 的单主题输入；成功率与耗时对应不同任务集。
+- **改写没有最低长度契约**。150 字是上限，不是必须写满；当前 20 条回归成品为 57–125 字，其中 18 条低于 100 字。
+- **限定词保真未清零**。25 条回归中仍有 2 条被标记为风险：把“应”改成“一定”，或丢掉“不一定”。极端长度兜底可能牺牲限定词；该标记是启发式，不是语义验收。
+- **points 结构校验不等于语义合格**。它只检查条数、单项长度和拼接字符，不判断要点是否重复、遗漏或与 summary 脱节。
+- **`--trust-existing` 是一个信任开关**，不校验输入哈希；不要在普通重跑中使用。
+- **没有实现 Web UI 或数据库**。所有状态都在 JSON 文件和输入哈希里。
+
+## 为什么不让本地模型直接跑 agent
+
+试过，不可行：agent 单次请求约 9.5 万 token，长会话可到 42 万；本地 4k/8k/16k 窗口直接 400。即使塞得下，每轮重发历史也会把延迟放大到分钟级。边界应该是：**本地当工人，云端当大脑**。
+
+## 目录
+
+```text
+local-worker/
+├── src/
+│   ├── contracts.mjs        # 共享的 token 估算、长度/points/限定词校验
+│   ├── worker.mjs           # 执行器：预检、调用 Ollama、校验、落盘、续跑
+│   ├── orchestrator.mjs     # 编排：切块、合并、报告、补位清单
+│   └── setup-batch.mjs      # 生成 200 条压力集（模板内联）
+├── examples/                # 示例输入
+├── scripts/
+│   └── cloud-fallback.example.mjs   # 云端补位骨架（OpenAI 兼容）
+├── docs/
+│   ├── workflow.md          # 五步 runbook 与补位契约
+│   ├── benchmarks.md        # 基准方法、token 比例、接口坑
+│   └── agent-orchestration.md # 在 agent/CI 中驱动的可选示例
+├── test/
+│   └── contracts.test.mjs   # 契约测试（node:test）
+├── tasks.example.jsonl      # 3 条最小任务
+├── package.json
+├── CONTRIBUTING.md
+├── CHANGELOG.md
+└── LICENSE
+```
+
+## 开发
+
+没有构建步骤。改完源码直接跑：
+
+```bash
+node --check src/contracts.mjs
+node --check src/worker.mjs
+node --check src/orchestrator.mjs
+node --check src/setup-batch.mjs
+node test/contracts.test.mjs
+```
+
+需要真实端到端验证时，用 `tasks.example.jsonl` 跑 `out-demo`。更多约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## License
+
+MIT。见 [LICENSE](LICENSE)。

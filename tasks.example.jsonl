@@ -1,0 +1,3 @@
+{"id":"ex-summary","kind":"summary","model":"gpt-oss-20b:4k","input":"examples/summary.txt","system":"你是技术编辑。用 60 字以内概括正文，并给出 2-5 条要点。只输出 JSON。","format":"json","schema":{"type":"object","properties":{"summary":{"type":"string"},"points":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":5}},"required":["summary","points"],"additionalProperties":false},"required":["summary","points"],"params":{"num_predict":600,"temperature":0},"think":"low"}
+{"id":"ex-translate","kind":"translate","model":"gpt-oss-20b:4k","input":"examples/translate.txt","system":"你是技术翻译。把用户给的英文译成简洁的中文，只输出译文，不要解释。","params":{"num_predict":400,"temperature":0},"think":"low"}
+{"id":"ex-embed","kind":"embed","model":"bge-m3:latest","input":"examples/embed.txt"}

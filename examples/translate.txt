@@ -1,0 +1,1 @@
+A batch inference pipeline is usually limited by its preflight checks rather than by the model itself. The context window is a hard constraint: system prompt, task instruction, input text and expected output all share it. Underestimate any one of them and the server rejects the whole request with a 400 error. The first gate is therefore a token budget, not a retry loop.
