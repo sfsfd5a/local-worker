@@ -1,10 +1,17 @@
 # Changelog
 
+## 0.3.1 — 文档修正
+
+- 补记 0.3.0 的英文句号空格边界修复，避免对照 `src/chunk.mjs` 的 diff 时缺少说明。
+- 明确语义抽检的复合通过条件：状态 `ok`、事实覆盖率 ≥75%、无禁用表达、无限定词丢失；`sem-sm-03` 的失败不是单一覆盖率低于 75%。
+- 目录树补充 `.github/`、`.gitignore`、`README.md`/`README.en.md`，并注明完整文件清单以 `git ls-files` 为准（73 个）。
+
 ## 0.3.0 — 可移植性与语义证据
 
 - 切块改为句界优先、标点/码点兜底；新增 `src/chunk.mjs`，避免 UTF-16 硬切和代理对截断。
+- 修复英文句号后空格被吞掉的边界 bug（句界回退时误把 `. ` 的尾随空格计入下一块开头）。
 - 新增 `src/calibrate.mjs`：实测 token 比例、模板开销和生成速度，写入可选的 `local-worker.config.json`；预检、切块余量和超时下限读取该配置。
-- 新增 `benchmarks/semantic/` 12 条事实/限定词抽检集与 `src/eval.mjs`；最近一次 12/12 完成、11/12 通过（覆盖 97%），`sem-sm-03` 未过线，`sem-sm-01` 以 83% 停在阈值边缘。
+- 新增 `benchmarks/semantic/` 12 条事实/限定词抽检集与 `src/eval.mjs`；最近一次 12/12 完成、11/12 通过（覆盖 97%），`sem-sm-03` 未过线，`sem-sm-01` 覆盖 83% 但限定词齐全而通过。
 - 新增 `test/mock-ollama.test.mjs`，无 GPU 覆盖 400 溢出、非 JSON、超时和正常落盘。
 - 新增 `test/chunk.test.mjs`、`test/calibrate.test.mjs`、`test/eval.test.mjs`；CI 扩展到全部单元与 mock 测试。
 - 新增 `README.en.md`（由本地模型分块翻译后校对），中文 README 增加 English 入口。

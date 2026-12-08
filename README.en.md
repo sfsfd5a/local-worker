@@ -194,9 +194,11 @@ node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic
 cat out-semantic/semantic-report.md
 ```
 
-Automatic scoring evaluates fact coverage, qualifier retention, and forbidden expression avoidance, defaulting to a 75% coverage threshold for pass. The most recent run completed 12/12 tasks, with 11/12 passing and average fact coverage of 97% (97–99% across runs under the same conditions). The only case below the bar was `sem-sm-03`: the summary missed "sampling/full/slow requests" and lost modal qualifiers like "should/can." Another case, `sem-sm-01`, covered 83% and missed "database change notifications" but stayed above the 75% threshold, so it was not marked failed. Both are genuine semantic gaps, not script misjudgments.
+Pass/fail is composite: the status must be `ok`; fact coverage ≥75% is the baseline, and the output must contain no forbidden expressions and lose no qualifiers. Any failed condition fails the case; coverage alone is not the verdict.
 
-This is **a proxy metric for fact coverage, not a human gold set**. It can identify missing points, mistranslations, and qualifier drift, but cannot replace human judgment of style, accuracy, and readability.
+The most recent run completed 12/12 tasks, with 11/12 passing and average fact coverage of 97% (97–99% across runs under the same conditions). The only failure was `sem-sm-03`: it covered 83%, above 75%, but both missed the "sampling/full/slow requests" fact and dropped the modal qualifiers "should/can", so two conditions failed. `sem-sm-01` also covered 83% and missed "database change notifications", but kept all qualifiers and therefore passed. This explains why 83% can pass or fail: coverage is necessary, not sufficient. Both are genuine semantic gaps, not script misjudgments.
+
+This is **a proxy metric for fact coverage, not a human gold set**. It can detect missing facts and qualifier drift annotated in the spot-check set; factual mistranslations are caught only when the corresponding fact is annotated. It cannot judge whether a translation is idiomatic or a rewrite is coherent, and cannot replace human judgment of style, accuracy, and readability.
 
 ## Benchmark Results
 
@@ -206,7 +208,7 @@ On a Windows laptop with 12GB VRAM running Ollama 0.40.21:
 |---|---|
 | 200 mixed stress cases | 200/200, 541s, 71.2 tok/s, 1 model switch, 0 fallbacks |
 | 25 length/prompt regression | 25/25, 190s, 69.9 tok/s, 0 fallbacks; `qualifier_risk` 5/25 (live run) |
-| 12 semantic spot checks | 12/12 completed; 11/12 passed fact coverage check (97% coverage this run; another case at 83% stayed above the failure threshold) |
+| 12 semantic spot checks | 12/12 completed; 11/12 passed the composite check (97% coverage this run; another case at 83% passed with all qualifiers) |
 | 3 example tasks | 3/3, ~14–31s (depends on cold start) |
 
 > **Metric Note:** The 200-case stress set corresponds to two `rewrite` inputs from version 0.2.0; the 25-case regression corresponds to a single-topic input from 0.2.1. These task sets differ, so success rates and durations cannot be directly compared. For the 25-case regression, live runs on 2026-12-08 yielded 88–190s with `qualifier_risk` 2/25–5/25; variations stem from model warm-up, sampling, and merge retries (in the latest run `bs-002` took two merge attempts and 43s). Success rates are stable; treat duration and risk markers as variables, not constants.
@@ -235,6 +237,9 @@ We tried it; it does not work: an agent single request consumes approximately 95
 
 ```text
 local-worker/
+├── .github/
+│   ├── workflows/ci.yml     # Node 18/20 syntax checks, contract and mock tests
+│   └── ISSUE_TEMPLATE/      # bug and benchmark report templates
 ├── src/
 │   ├── contracts.mjs        # shared token estimate, runtime config, length/points/qualifier checks
 │   ├── chunk.mjs            # sentence-boundary and code-point-safe chunking
@@ -261,10 +266,15 @@ local-worker/
 │   └── mock-ollama.test.mjs # local mock Ollama integration test
 ├── tasks.example.jsonl      # 3 minimal tasks
 ├── package.json
+├── README.md
+├── README.en.md
 ├── CONTRIBUTING.md
 ├── CHANGELOG.md
+├── .gitignore
 └── LICENSE
 ```
+
+The tree lists only the main files and does not expand all 41 files under `benchmarks/` or the 4 examples under `examples/`. The complete list of 73 tracked files is `git ls-files`.
 
 ## Development
 
