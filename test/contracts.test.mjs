@@ -92,7 +92,7 @@ test("云端门禁：无审批也无策略时拒绝", () => {
 });
 
 test("云端门禁：策略覆盖分类与路径时放行", () => {
-  const task = { id: "t1", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
+  const task = { id: "t1", kind: "summary", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
   const policy = { allowed_classes: ["internal"], path_prefixes: ["reports/"], expires_at: new Date(Date.now() + 60000).toISOString() };
   const g = assertCloudAllowed(task, null, "h", policy);
   assert.equal(g.ok, true);
@@ -100,14 +100,14 @@ test("云端门禁：策略覆盖分类与路径时放行", () => {
 });
 
 test("云端门禁：策略分类或路径不符时拒绝", () => {
-  const task = { id: "t1", classification: "internal", cloud_allowed: true, input: "secrets/a.txt" };
+  const task = { id: "t1", kind: "summary", classification: "internal", cloud_allowed: true, input: "secrets/a.txt" };
   const policy = { allowed_classes: ["internal"], path_prefixes: ["reports/"] };
   assert.equal(assertCloudAllowed(task, null, "h", policy).code, "policy_path_denied");
   assert.equal(assertCloudAllowed({ ...task, input: "reports/a.txt" }, null, "h", { ...policy, allowed_classes: ["public"] }).code, "policy_class_denied");
 });
 
 test("云端门禁：过期策略拒绝", () => {
-  const task = { id: "t1", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
+  const task = { id: "t1", kind: "summary", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
   const policy = { allowed_classes: ["internal"], expires_at: new Date(Date.now() - 1000).toISOString() };
   assert.equal(assertCloudAllowed(task, null, "h", policy).code, "policy_expired");
 });
@@ -126,6 +126,23 @@ test("云端门禁：分类审批只覆盖同分类，secret 仍需逐任务", (
   assert.equal(assertCloudAllowed(secret, ap, "h").code, "approval_scope_mismatch");
   const secretAp = { scope: "class", classification: "secret" };
   assert.equal(assertCloudAllowed(secret, secretAp, "h").code, "secret_needs_approval");
+});
+
+test("云端门禁：策略按 kind 限制，review 默认排除", () => {
+  const task = { id: "t1", kind: "review", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
+  const policy = { allowed_classes: ["internal"], path_prefixes: ["reports/"] };
+  assert.equal(assertCloudAllowed(task, null, "h", policy).code, "policy_kind_denied");
+  const ok = { ...task, kind: "summary" };
+  assert.equal(assertCloudAllowed(ok, null, "h", policy).ok, true);
+});
+
+test("云端门禁：字节上限与 kind 绑定", () => {
+  const task = { id: "t1", kind: "summary", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
+  const policy = { allowed_classes: ["internal"], path_prefixes: ["reports/"], max_bytes_per_task: 10 };
+  assert.equal(assertCloudAllowed(task, null, "h", policy, { bytes: 11 }).code, "policy_byte_limit");
+  assert.equal(assertCloudAllowed(task, null, "h", policy, { bytes: 10 }).ok, true);
+  const ap = { scope: "task", id: "t1", sha1: "h", kind: "translate", expires_at: new Date(Date.now() + 60000).toISOString() };
+  assert.equal(assertCloudAllowed(task, ap, "h").code, "approval_scope_mismatch");
 });
 
 test("云端门禁：未知 scope 拒绝", () => {

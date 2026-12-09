@@ -6,8 +6,8 @@ import crypto from "node:crypto";
 
 const MAX_BYTES = 5 * 1024 * 1024;
 
-async function loadKey(dir) {
-  const p = path.join(dir, "audit.key");
+async function loadKey(dir, name = "audit.key") {
+  const p = path.join(dir, name);
   try {
     const k = (await fs.readFile(p, "utf8")).trim();
     if (k) return k;
@@ -34,6 +34,21 @@ export async function appendAudit(dir, rec) {
   await fs.appendFile(p, JSON.stringify(full) + "\n", "utf8");
 }
 
-export async function readKey(dir) {
-  return loadKey(dir);
+export async function readKey(dir, name = "audit.key") {
+  return loadKey(dir, name);
+}
+
+export async function signApproval(dir, rec) {
+  const key = await loadKey(dir, "token.key");
+  return { ...rec, sig: signRecord(rec, key) };
+}
+
+export async function verifyApproval(dir, rec) {
+  if (!rec || typeof rec.sig !== "string") return false;
+  let key;
+  try { key = (await fs.readFile(path.join(dir, "token.key"), "utf8")).trim(); } catch { return false; }
+  if (!key) return false;
+  const { sig, ...body } = rec;
+  const want = signRecord(body, key);
+  return sig.length === want.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want));
 }

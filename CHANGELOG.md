@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2 — 门禁收紧
+
+- policy 增加 `allowed_kinds`（默认 `summary/translate/rewrite`），review 与 embed 默认排除；审批记录绑定 `kind`。
+- policy 增加 `max_bytes_per_task`（默认 256KB）与 `bytes_by_kind`；超限返回 `policy_byte_limit` 并带 `needed_bytes`。
+- 审批记录改用独立的 `approvals/token.key` 做 HMAC 签名，`audit.key` 只签审计；篡改可检出。
+- `--allow-secret-show` 必须同时提供 `--actor`，否则拒绝。
+- `report.json` 增加 `schema_name: "local-worker/report"`，避免与 B 的 `run-summary` 版本号混淆。
+
 ## 0.4.1 — 审批门禁
 
 - 任务契约新增 `cloud_allowed`（默认 `false`）；没有显式声明的任务不会被任何云端入口发送。

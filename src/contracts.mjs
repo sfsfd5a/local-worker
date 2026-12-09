@@ -187,7 +187,7 @@ export function qualifierRisk(input, output) {
 // 而不是各自判断。默认拒绝：没有显式 cloud_allowed=true 就不放行。
 export const CLASS_RANK = { public: 0, internal: 1, secret: 2 };
 
-export function assertCloudAllowed(task, approval, sha, policy) {
+export function assertCloudAllowed(task, approval, sha, policy, opts = {}) {
   if (!task || task.cloud_allowed !== true) {
     return { ok: false, code: "cloud_not_allowed", reason: "任务未声明 cloud_allowed=true" };
   }
@@ -217,6 +217,9 @@ export function assertCloudAllowed(task, approval, sha, policy) {
     if (approval.expires_at && Date.parse(approval.expires_at) < Date.now()) {
       return { ok: false, code: "approval_expired", reason: "审批已过期" };
     }
+    if (approval.kind && approval.kind !== task.kind) {
+      return { ok: false, code: "approval_scope_mismatch", reason: "审批绑定的 kind 与任务不符" };
+    }
     if ((task.classification || "secret") === "secret" && scope !== "task") {
       return { ok: false, code: "secret_needs_approval", reason: "secret 只接受逐任务审批" };
     }
@@ -229,6 +232,14 @@ export function assertCloudAllowed(task, approval, sha, policy) {
     const cls = task.classification || "secret";
     const classes = Array.isArray(policy.allowed_classes) ? policy.allowed_classes : [];
     const prefixes = Array.isArray(policy.path_prefixes) ? policy.path_prefixes : [];
+    const kinds = Array.isArray(policy.allowed_kinds) ? policy.allowed_kinds : ["summary", "translate", "rewrite"];
+    if (!kinds.includes(task.kind)) {
+      return { ok: false, code: "policy_kind_denied", reason: "策略不允许该任务类型: " + task.kind };
+    }
+    const byteLimit = (policy.bytes_by_kind && policy.bytes_by_kind[task.kind]) || policy.max_bytes_per_task || 0;
+    if (byteLimit && Number.isFinite(opts.bytes) && opts.bytes > byteLimit) {
+      return { ok: false, code: "policy_byte_limit", reason: "任务 " + opts.bytes + " 字节，超过上限 " + byteLimit, needed_bytes: opts.bytes, limit: byteLimit };
+    }
     if (!classes.includes(cls)) {
       return { ok: false, code: "policy_class_denied", reason: "策略不允许该分类: " + cls };
     }

@@ -204,7 +204,12 @@ node src/fallback.mjs --revoke bs-004
 }
 ```
 
-策略只覆盖非 `secret`；`secret` 永远需要逐条审批。审计每行带 HMAC-SHA256 签名（密钥 `approvals/audit.key`，首次运行生成、权限 0600），超过 5MB 自动轮转到 `audit-<时间>.jsonl`。
+策略只覆盖非 `secret`；`secret` 永远需要逐条审批。策略还限制任务类型与体积：
+
+- `allowed_kinds` 默认 `["summary","translate","rewrite"]`；`review` 与 `embed` 默认不走策略，需要逐条审批。
+- `max_bytes_per_task` 默认 256KB，可按 `bytes_by_kind` 覆盖（例如 summary 262144、translate 131072）；超限直接拒绝并返回 `needed_bytes`。
+
+审批记录用独立的 `approvals/token.key` 签名，审计用 `approvals/audit.key`；两把密钥分开，轮换互不影响。审计每行带 HMAC-SHA256 签名，超过 5MB 自动轮转到 `audit-<时间>.jsonl`。`--allow-secret-show` 必须同时给 `--actor`。
 
 审批令牌有三种 scope，默认逐任务：
 
@@ -228,6 +233,8 @@ node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batc
 ```
 
 补位应该是长尾，不是常态。如果 fallback 占比超过 10%，先检查预检、模型选择和超时配置，而不是直接加大云端配额。
+
+> 如果你同时使用 `local-worker-supervisor`（B），A 的隐私边界由 B 的 `policy.json` 决定；A 本身不感知 B 的存在，也不对 B 的出境负责。
 
 ## 两个调参建议
 

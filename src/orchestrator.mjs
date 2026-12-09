@@ -286,6 +286,7 @@ async function main() {
     + "\n云端门禁: 阻断 " + cloudBlocked + " 条（未 cloud_allowed），待审批 " + pendingApproval + " 条\n";
   await fs.writeFile(path.join(OUT, "report.md"), report, "utf8");
   await writeJson(path.join(OUT, "report.json"), {
+    schema_name: "local-worker/report",
     schema_version: 1,
     cloud_blocked_count: cloudBlocked,
     pending_approval_count: pendingApproval,

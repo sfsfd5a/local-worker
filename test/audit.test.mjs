@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { appendAudit, readKey, signRecord } from "../src/audit.mjs";
+import { appendAudit, readKey, signApproval, signRecord, verifyApproval } from "../src/audit.mjs";
 
 test("审计记录带 HMAC 签名且可复算", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lw-audit-"));
@@ -16,6 +16,17 @@ test("审计记录带 HMAC 签名且可复算", async () => {
   assert.equal(sig, signRecord(body, key));
   assert.equal(rec.action, "imported");
   assert.equal(rec.id, "t1");
+});
+
+test("审批签名用独立 token.key，篡改可检出", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lw-token-"));
+  const rec = { id: "t1", sha1: "h", scope: "task", kind: "summary" };
+  const signed = await signApproval(dir, rec);
+  assert.equal(await verifyApproval(dir, signed), true);
+  assert.equal(await verifyApproval(dir, { ...signed, id: "t2" }), false);
+  const auditKey = await readKey(dir);
+  const tokenKey = await readKey(dir, "token.key");
+  assert.notEqual(auditKey, tokenKey);
 });
 
 test("审计日志不含正文与输出字段", async () => {

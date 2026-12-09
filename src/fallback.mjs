@@ -6,7 +6,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
 import { validateOutput, requiredFieldsFor, withQualifierRule, outputLimitFor, assertCloudAllowed } from "./contracts.mjs";
-import { appendAudit } from "./audit.mjs";
+import { appendAudit, signApproval, verifyApproval } from "./audit.mjs";
 
 function parse(argv) {
   const o = { root: ".", tasks: "tasks-batch.jsonl", out: "out-batch", ttlHours: 24 };
@@ -62,13 +62,18 @@ async function readJson(p) {
 
 
 async function resolveApproval(APPROVALS, task) {
-  const t = await readJson(path.join(APPROVALS, task.id + ".json"));
-  if (t) return t;
-  if (task.batch) {
-    const b = await readJson(path.join(APPROVALS, "batch-" + task.batch + ".json"));
-    if (b) return b;
+  const candidates = [
+    path.join(APPROVALS, task.id + ".json"),
+    task.batch ? path.join(APPROVALS, "batch-" + task.batch + ".json") : null,
+    path.join(APPROVALS, "class-" + (task.classification || "secret") + ".json"),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    const rec = await readJson(p);
+    if (!rec) continue;
+    if (await verifyApproval(APPROVALS, rec)) return rec;
+    await appendAudit(APPROVALS, { at: new Date().toISOString(), action: "approval_invalid", id: task.id, path: path.basename(p) });
   }
-  return readJson(path.join(APPROVALS, "class-" + (task.classification || "secret") + ".json"));
+  return null;
 }
 
 async function main() {
@@ -135,9 +140,10 @@ async function main() {
     else if (scope === "batch") { rec.batch = args.batch; name = "batch-" + args.batch + ".json"; }
     else { rec.classification = cls; name = "class-" + cls + ".json"; }
     await fs.mkdir(APPROVALS, { recursive: true });
+    const signed = await signApproval(APPROVALS, rec);
     const p = path.join(APPROVALS, name);
     const tmp = p + ".tmp-" + process.pid;
-    await fs.writeFile(tmp, JSON.stringify(rec, null, 2), "utf8");
+    await fs.writeFile(tmp, JSON.stringify(signed, null, 2), "utf8");
     await fs.rename(tmp, p);
     await audit(APPROVALS, { at: rec.approved_at, action: "approve_" + scope, id: rec.id || null, batch: rec.batch || null, classification: rec.classification || cls, expires_at: rec.expires_at });
     console.log("[approve:" + scope + "] " + (rec.id || rec.batch || rec.classification) + " -> " + p);
@@ -152,6 +158,11 @@ async function main() {
   }
 
   if (args.show) {
+    if (args.allowSecretShow && !args.actor) {
+      console.error("[denied] --allow-secret-show 需要显式 --actor <名字>，避免脚本无脑开启");
+      process.exitCode = 2;
+      return;
+    }
     if (cls === "secret" && !args.allowSecretShow) {
       await audit(APPROVALS, { at: new Date().toISOString(), action: "show_blocked", id: task.id, sha1: sha, classification: cls });
       console.error("[denied] secret_needs_approval: secret 任务的 prompt 需显式 --allow-secret-show");
@@ -177,7 +188,7 @@ async function main() {
   }
 
   const approval = await resolveApproval(APPROVALS, task);
-  const gate = assertCloudAllowed(task, approval, sha, POLICY);
+  const gate = assertCloudAllowed(task, approval, sha, POLICY, { bytes: Buffer.byteLength(inputText || "", "utf8") });
   if (!gate.ok) {
     await audit(APPROVALS, { at: new Date().toISOString(), action: "import_denied", id: task.id, sha1: sha, classification: cls, code: gate.code });
     console.error("[denied] " + gate.code + ": " + gate.reason);
