@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3 — 补位清单记录真实载荷
+
+- `fallback.jsonl` 增加 `stage`（`task` / `merge`）、`bytes`（实际载荷字节数）。
+- 切块合并阶段失败时，清单额外带 `merge_input_path` 与 `merge_input_sha1`；B 侧应优先读合并输入，避免把全文重新摘要。
+- 原始长文不再用原始 input 的字节数判断策略上限，改用实际载荷。
+
 ## 0.4.2 — 门禁收紧
 
 - policy 增加 `allowed_kinds`（默认 `summary/translate/rewrite`），review 与 embed 默认排除；审批记录绑定 `kind`。

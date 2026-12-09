@@ -98,7 +98,7 @@ worker 与 orchestrator 在同一进程内协作，不需要子进程权限。�
 {"id":"task-001","kind":"summary","model":"your-model","input_sha1":"…","classification":"secret","reason":"context_overflow","timeout_ms":null}
 ```
 
-不含输入路径、正文与错误原文；需要路径时加 `--include-path-in-manifest`。
+不含输入路径、正文与错误原文；需要路径时加 `--include-path-in-manifest`。合并阶段失败的条目带 `stage: "merge"`、`merge_input_path` 与 `merge_input_sha1`，补位端优先读合并输入。
 
 补位端先确认授权：任务行里 `"cloud_allowed": true`；`secret` 任务还要一条审批：
 

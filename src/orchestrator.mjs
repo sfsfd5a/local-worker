@@ -7,6 +7,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import crypto from "node:crypto";
 import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, validateOutput } from "./contracts.mjs";
 import { splitText } from "./chunk.mjs";
 
@@ -249,15 +250,34 @@ async function main() {
     rows.push({ task, rec });
   }
 
-  const fallback = rows.filter((r) => r.rec.status !== "ok").map((r) => ({
-    id: r.task.id, kind: r.task.kind, model: r.task.model,
-    ...(args.includePath ? { input: r.task.input } : {}),
-    input_sha1: r.rec.input_sha1 || r.task.__sha || null,
-    classification: r.task.classification || "secret",
-    cloud_allowed: r.task.cloud_allowed === true,
-    reason: (r.rec.error && r.rec.error.code) || "error",
-    timeout_ms: (r.rec.error && r.rec.error.timeout_ms) || null,
-  }));
+  const fallback = [];
+  for (const r of rows) {
+    if (r.rec.status === "ok") continue;
+    const entry = {
+      id: r.task.id, kind: r.task.kind, model: r.task.model,
+      ...(args.includePath ? { input: r.task.input } : {}),
+      input_sha1: r.rec.input_sha1 || r.task.__sha || null,
+      classification: r.task.classification || "secret",
+      cloud_allowed: r.task.cloud_allowed === true,
+      reason: (r.rec.error && r.rec.error.code) || "error",
+      timeout_ms: (r.rec.error && r.rec.error.timeout_ms) || null,
+    };
+    const mergeRel = "work/" + r.task.id + ".merge.txt";
+    const mergeBuf = r.rec.meta && r.rec.meta.chunked
+      ? await fs.readFile(path.resolve(ROOT, mergeRel)).catch(() => null)
+      : null;
+    if (mergeBuf) {
+      entry.stage = "merge";
+      entry.merge_input_path = mergeRel;
+      entry.merge_input_sha1 = crypto.createHash("sha1").update(mergeBuf).digest("hex");
+      entry.bytes = mergeBuf.length;
+    } else {
+      entry.stage = "task";
+      const buf = await fs.readFile(path.resolve(ROOT, r.task.input)).catch(() => null);
+      entry.bytes = buf ? buf.length : null;
+    }
+    fallback.push(entry);
+  }
   if (fallback.length) {
     await fs.writeFile(path.join(OUT, "fallback.jsonl"), fallback.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
     console.log("[fallback] " + fallback.length + " 条转入云端补位队列: " + fallback.map((x) => x.id + "(" + x.reason + ")").join(", "));

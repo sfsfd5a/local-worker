@@ -154,7 +154,7 @@ tasks.jsonl
 
 local-worker 不追求无人值守：**人在环路是特性，不是缺陷**。需要“跑完自己交代、失败自己补位”的场景，用 supervisor（B），不要在这里加自动降级。
 
-orchestrator **不会**自己调用云端。它只把失败任务写进 `out-batch/fallback.jsonl`，而且清单是最小化的：`id / kind / model / input_sha1 / classification / reason`，不含输入路径、正文和错误原文。补位是显式的外部动作，这样“本地优先”才不会被悄悄替换成“云端优先”。
+orchestrator **不会**自己调用云端。它只把失败任务写进 `out-batch/fallback.jsonl`，而且清单是最小化的：`id / kind / model / input_sha1 / classification / reason / stage / bytes`，不含输入路径、正文和错误原文。切块合并失败时，额外带 `merge_input_path` 与 `merge_input_sha1`，补位端应优先读合并输入（通常只有几 KB 的块级结果），而不是重新摘要全文。补位是显式的外部动作，这样“本地优先”才不会被悄悄替换成“云端优先”。
 
 最小流程：
 
