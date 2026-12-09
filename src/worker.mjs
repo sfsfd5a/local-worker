@@ -9,7 +9,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, validateOutput, withQualifierRule } from "./contracts.mjs";
+import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, validateOutput, withQualifierRule } from "./contracts.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 
@@ -232,7 +232,7 @@ function buildResult(task, inputText, r, attempts) {
       err.truncated = meta.truncated; err.eval_tokens = meta.eval_tokens;
       throw err;
     }
-    checkRequired(parsed, task.required, task.id);
+    checkRequired(parsed, requiredFieldsFor(task), task.id);
     assertOutput(task, parsed);
     meta.qualifier_risk = qualifierRisk(inputText, outputText(parsed));
     return { output: parsed, meta };
@@ -307,27 +307,51 @@ async function runChatTask(task) {
 
 async function runEmbeds(tasks) {
   const results = [];
-  const batches = [];
-  for (let i = 0; i < tasks.length; i += 32) batches.push(tasks.slice(i, i + 32));
-  for (const batch of batches) {
-    const texts = [];
-    for (const t of batch) texts.push(await fs.readFile(path.resolve(ROOT, t.input), "utf8"));
-    const t0 = Date.now();
-    const res = await fetch(OLLAMA + "/api/embed", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: batch[0].model, input: texts }),
-    });
-    const j = await res.json();
-    if (!res.ok) throw mkErr("http_" + res.status, String(j.error || res.status));
-    const per = (Date.now() - t0) / batch.length;
-    batch.forEach((task, i) => {
-      results.push({
-        task,
-        output: { vector: j.embeddings[i], dim: j.embeddings[i].length, model: task.model },
-        meta: { time_ms: Math.round(per), tok_per_s: null, prompt_tokens: 0, eval_tokens: 0 },
+  // 不同 embedding 模型不能共享一次 /api/embed 请求，否则向量会张冠李戴。
+  // 这里再做一次按模型分组，不依赖调用方是否已经分好。
+  const models = [...new Set(tasks.map((t) => t.model))];
+  for (const model of models) {
+    const group = tasks.filter((t) => t.model === model);
+    for (let i = 0; i < group.length; i += 32) {
+      const batch = group.slice(i, i + 32);
+      const texts = [];
+      for (const t of batch) texts.push(await fs.readFile(path.resolve(ROOT, t.input), "utf8"));
+      const t0 = Date.now();
+      const timeoutMs = args.timeout || 120000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let res, j;
+      try {
+        res = await fetch(OLLAMA + "/api/embed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, input: texts }),
+          signal: controller.signal,
+        });
+        j = await res.json().catch(() => null);
+      } catch (e) {
+        if (e.name === "AbortError") throw mkErr("timeout", "embed 超时 " + timeoutMs + "ms", { timeout_ms: timeoutMs });
+        throw mkErr("network", e.message);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!res.ok) throw mkErr("http_" + res.status, String((j && j.error) || res.status));
+      if (!j || !Array.isArray(j.embeddings) || j.embeddings.length !== batch.length) {
+        throw mkErr("bad_embedding_response", "embed 返回数量不符: expected " + batch.length);
+      }
+      const per = (Date.now() - t0) / batch.length;
+      batch.forEach((task, i) => {
+        const vector = j.embeddings[i];
+        if (!Array.isArray(vector) || vector.length === 0) {
+          throw mkErr("bad_embedding_response", "embed " + task.id + " 返回空向量");
+        }
+        results.push({
+          task,
+          output: { vector, dim: vector.length, model },
+          meta: { time_ms: Math.round(per), tok_per_s: null, prompt_tokens: 0, eval_tokens: 0 },
+        });
       });
-    });
+    }
   }
   return results;
 }
@@ -344,7 +368,16 @@ async function reconcileFallback() {
   const keep = [], resolved = [];
   for (const e of entries) {
     const rec = await readJson(path.join(OUT_DIR, e.id + ".json"));
-    if (rec && rec.status === "ok") resolved.push(e); else keep.push(e);
+    let ok = !!(rec && rec.status === "ok");
+    // 默认不接受输入已变的旧 ok；只有显式 --trust-existing 才跳过哈希校验。
+    if (ok && !args.trustExisting) {
+      if (typeof e.input !== "string") ok = false;
+      else {
+        const current = await fs.readFile(path.resolve(ROOT, e.input), "utf8").catch(() => null);
+        ok = current !== null && rec.input_sha1 === sha1(current);
+      }
+    }
+    if (ok) resolved.push(e); else keep.push(e);
   }
   if (!resolved.length) return;
   await fs.appendFile(path.join(OUT_DIR, "fallback-resolved.jsonl"),
@@ -375,16 +408,17 @@ async function main() {
   let selected = args.limit ? tasks.slice(0, args.limit) : tasks;
   if (args.ids && args.ids.length) selected = selected.filter((t) => args.ids.includes(t.id));
 
-  // 分组：embed 最后；其余按模型名，组内按估算 token 升序
+  // 分组：embed 最后；embed 必须再按模型分组，其余按模型名，组内按估算 token 升序
   const groups = new Map();
   for (const t of selected) {
-    const key = t.kind === "embed" ? "__embed__" : t.model;
+    const key = t.kind === "embed" ? "embed:" + t.model : t.model;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(t);
   }
   const order = [...groups.keys()].sort((a, b) => {
-    if (a === "__embed__") return 1;
-    if (b === "__embed__") return -1;
+    const aEmbed = a.startsWith("embed:"), bEmbed = b.startsWith("embed:");
+    if (aEmbed && !bEmbed) return 1;
+    if (!aEmbed && bEmbed) return -1;
     return a < b ? -1 : a > b ? 1 : 0;
   });
 
@@ -395,11 +429,22 @@ async function main() {
 
   for (const key of order) {
     const group = groups.get(key);
-    if (key === "__embed__") {
+    if (key.startsWith("embed:")) {
       const todo = [];
       for (const t of group) {
         const p = path.join(OUT_DIR, t.id + ".json");
-        if (!args.force && (await exists(p))) { summary.skipped++; continue; }
+        const inputText = await fs.readFile(path.resolve(ROOT, t.input), "utf8").catch(() => null);
+        if (inputText === null) {
+          await writeError(t, mkErr("input_missing", "缺少输入文件 " + t.input), 0);
+          summary.error++; continue;
+        }
+        t.__sha = sha1(inputText);
+        if (!args.force) {
+          const prev = await readJson(p);
+          if (prev && prev.status === "ok" && (args.trustExisting || prev.input_sha1 === t.__sha)) {
+            summary.skipped++; continue;
+          }
+        }
         todo.push(t);
       }
       if (!todo.length) continue;

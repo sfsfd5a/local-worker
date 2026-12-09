@@ -6,13 +6,13 @@
 
 **把 Ollama 本地模型当作批量工人，而不是 agent。**
 
-local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它不运行 agent 循环，不维护对话历史，也不把整段上下文反复发给模型；它只负责把一批机械任务可靠地跑完。参考环境下，25 条回归最近一次 25/25、190 秒（同日多次 88–190 秒，合并重试会拉长）；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
+local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它只负责把一批机械任务跑完，不运行 agent 循环，也不维护对话历史。参考环境下，25 条回归最近一次 25/25、190 秒（同日多次 88–190 秒，合并重试会拉长）；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
 
-适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位，而不是让本地模型硬扛。
+适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位。
 
 ## 为什么需要它
 
-本地模型的短板不是“不够聪明”，而是上下文窗口小、冷启动慢、长任务容易超时。直接把它塞进 agent 循环，会遇到两个问题：
+本地模型的主要限制是上下文窗口小、冷启动慢、长任务容易超时。把它放进 agent 循环，会遇到两个问题：
 
 - agent 的一次请求可能达到数万甚至数十万 token，4k/8k/16k 的本地窗口直接 400；
 - 即使塞得下，每轮重发历史也会把延迟放大到分钟级。
@@ -26,11 +26,11 @@ local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 
 - **句界安全切块**：优先在句子边界切，超长句再退化到标点/码点；不会把代理对切成两半，也不会硬切在句子中间。
 - **本机自动校准**：`calibrate` 实测当前模型的 token 比例、模板开销和生成速度，写成本地配置；换机器不用改代码。
 - **语义抽检**：附带 12 条带事实/限定词期望的抽检集和自动评分脚本，把“跑通”和“说对”分开。
-- **按模型分组**：同一模型的任务连续执行，减少显存换入换出；嵌入任务单独分组。
+- **按模型分组**：同一模型的任务连续执行，减少显存换入换出；嵌入任务也按模型单独分组。
 - **动态超时**：按 `model|kind` 维护指数滑动平均，阈值随输出预算调整，并剥离冷加载时间。
-- **结构化输出**：支持 Ollama 的 `format:"json"` 和 JSON Schema，校验必填字段、长度、points 结构。
+- **结构化输出**：支持 Ollama 的 `format:"json"` 和 JSON Schema，校验任务级 `required`、JSON Schema 的 `required`、长度和 points 结构。
 - **限定词风险标记**：rewrite/summary 注入“保留可能、通常、条件”的规则，并在 `meta.qualifier_risk` 中标记可疑输出。
-- **断点续跑**：按输入内容的 SHA-1 判断是否已处理；中断后直接重跑即可。
+- **断点续跑**：按输入内容的 SHA-1 判断是否已处理，chat 与 embedding 都适用；中断后直接重跑即可。
 - **补位队列**：失败任务写入 `fallback.jsonl`，由外部云端补齐；补位不是隐藏的重试。
 - **零运行时依赖**：只用 Node.js 标准库和 Ollama HTTP API。
 
@@ -130,7 +130,7 @@ tasks.jsonl
 | `input` | 是 | 相对仓库根目录的输入文件路径 |
 | `system` | 否 | 任务指令。**提示词必须写在这里**，kind 不会替你生成 |
 | `format` / `schema` | 否 | `"json"` 或 JSON Schema，启用结构化输出 |
-| `required` | 否 | 必填字段列表；缺失判失败 |
+| `required` | 否 | 任务级必填字段；JSON Schema 的 `required` 也会校验，缺失判失败 |
 | `limits` | 否 | 覆盖默认输出上限，例如 `{"summary":80}`；`null` 关闭该 kind 的长度校验 |
 | `params` | 否 | `num_predict` / `temperature` / `seed` |
 | `think` | 否 | `false` / `"low"` / `"high"`；gpt-oss 建议 `"low"` |
@@ -148,7 +148,7 @@ tasks.jsonl
 {"id":"ex-summary","kind":"summary","status":"ok","model":"gpt-oss-20b:4k","input_sha1":"…","output":{"summary":"…","points":["…"]},"meta":{"attempts":1,"time_ms":2912,"tok_per_s":46.1}}
 ```
 
-失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`json_invalid`、`input_missing`）以及 `needed` / `available`。
+失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`）以及 `needed` / `available`。
 
 ## 补位：把长尾交给云端
 
@@ -238,7 +238,7 @@ cat out-semantic/semantic-report.md
 ```text
 local-worker/
 ├── .github/
-│   ├── workflows/ci.yml     # Node 18/20 语法检查、契约与 mock 测试
+│   ├── workflows/ci.yml     # Node 18/20 语法检查、契约、mock 与回归测试
 │   └── ISSUE_TEMPLATE/      # bug 与 benchmark 反馈模板
 ├── src/
 │   ├── contracts.mjs        # 共享的 token 估算、运行时配置、长度/points/限定词校验
@@ -263,7 +263,9 @@ local-worker/
 │   ├── chunk.test.mjs       # 切块边界与代理对
 │   ├── calibrate.test.mjs   # 校准结果合并
 │   ├── eval.test.mjs        # 语义评分
-│   └── mock-ollama.test.mjs # 本地 mock Ollama 集成测试
+│   ├── mock-ollama.test.mjs # 本地 mock Ollama 集成测试
+│   ├── orchestrator.test.mjs # 退出码、维度与 schema.required
+│   └── embed.test.mjs       # 多模型 embedding 与哈希续跑
 ├── tasks.example.jsonl      # 3 条最小任务
 ├── package.json
 ├── README.md
@@ -274,7 +276,7 @@ local-worker/
 └── LICENSE
 ```
 
-目录树只列主要文件，不逐项展开 `benchmarks/` 的 41 个文件、`examples/` 的 4 个示例等；完整的 73 个受版本控制文件以 `git ls-files` 为准。
+目录树只列主要文件，不逐项展开 `benchmarks/` 的 41 个文件、`examples/` 的 4 个示例等；完整的 75 个受版本控制文件以 `git ls-files` 为准。
 
 ## 开发
 
@@ -293,6 +295,8 @@ node test/chunk.test.mjs
 node test/calibrate.test.mjs
 node test/eval.test.mjs
 node test/mock-ollama.test.mjs
+node test/orchestrator.test.mjs
+node test/embed.test.mjs
 ```
 
 需要真实端到端验证时，用 `tasks.example.jsonl` 跑 `out-demo`。更多约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。

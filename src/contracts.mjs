@@ -80,6 +80,16 @@ export function outputLimitFor(task) {
   return (task && OUTPUT_LIMITS[task.kind]) || null;
 }
 
+// 任务级 required 与 JSON Schema required 合并。
+// 只写 schema.required 的用户也应该得到必填字段校验，而不是静默跳过。
+export function requiredFieldsFor(task) {
+  const schemaRequired = task && task.schema && Array.isArray(task.schema.required)
+    ? task.schema.required
+    : [];
+  const taskRequired = task && Array.isArray(task.required) ? task.required : [];
+  return [...new Set([...taskRequired, ...schemaRequired])];
+}
+
 export const POINTS_MAX_CHARS = 80;
 
 // points 不是普通字符串字段：数组长度、每项独立性和是否被拼接，
@@ -134,7 +144,7 @@ export function validateOutput(task, output) {
     }
   }
   if (task && task.kind === "summary" &&
-      ((task.required || []).includes("points") || (output && "points" in output))) {
+      (requiredFieldsFor(task).includes("points") || (output && "points" in output))) {
     errors.push(...validatePoints(output));
   }
   return { ok: errors.length === 0, errors };

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 — 可靠性修复
+
+- 修复有失败任务时 orchestrator 仍退出 0 的问题；最终 `fallback` 非空时退出码为 1。
+- embedding 按模型分组请求，不再把第一个模型的向量写给后续模型；结果写入真实的 `input_sha1`，续跑时按哈希校验。
+- embedding 请求默认 120 秒超时（`--timeout` 可覆盖），并校验返回数量与空向量。
+- embedding 维度不再硬编码 1024；可用 `dim` 或 `params.dim` 指定，未指定时接受任意非空向量。
+- 规划阶段隔离坏模型与负预算：单条失败不会终止整批，交给 worker 落 `model_missing` 或 `context_overflow`。
+- fallback reconcile 默认校验输入哈希，避免旧 ok 结果清掉当前队列。
+- 长 rewrite 的切块结果改为模型合并压缩，不再直接拼接后超过 150 字上限。
+- `schema.required` 现在与任务级 `required` 一起校验。
+- 新增 `test/orchestrator.test.mjs` 与 `test/embed.test.mjs`，覆盖退出码、维度、坏模型隔离、负预算、长 rewrite 合并、多模型 embedding 和哈希续跑；全部测试 39 条通过。
+- 文档同步错误码、超时、embedding 分组、测试入口和 25 条基准主表口径。
+
 ## 0.3.1 — 文档修正
 
 - 补记 0.3.0 的英文句号空格边界修复，避免对照 `src/chunk.mjs` 的 diff 时缺少说明。

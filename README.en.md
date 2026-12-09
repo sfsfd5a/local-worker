@@ -6,18 +6,18 @@ English | [中文](README.md)
 
 **Treat local Ollama models as batch workers, not agents.**
 
-local-worker is a zero-runtime-dependency Node.js batch pipeline: it takes JSONL tasks and outputs structured JSON, readable reports, and a fallback queue. It does not run agent loops, maintain conversation history, or repeatedly send full context to the model; it simply executes a batch of mechanical tasks reliably. On the reference machine, 25 regression tasks achieved 25/25 in 190 seconds (88–190 seconds across runs on the same day; a merge retry can lengthen the run); 200 stress-test tasks achieved 200/200 in 541 seconds. The two task sets are not directly comparable; see "Boundaries and Known Limitations" below.
+local-worker is a zero-runtime-dependency Node.js batch pipeline. It reads JSONL tasks and writes structured JSON, readable reports, and a fallback queue. It runs mechanical batches only: no agent loop, no conversation history. On the reference machine, 25 regression tasks finished 25/25 in 190 seconds (88–190 seconds across runs that day; a merge retry can lengthen a run), and 200 stress-test tasks finished 200/200 in 541 seconds. The two task sets are not directly comparable; see "Boundaries and Known Limitations" below.
 
-Suitable scenarios: summarization, translation, rewriting, code review, text embedding, and any batch processing where "input is fixed, output is verifiable, and tasks are independent." Long-tail failures go to `fallback.jsonl` for backfill by your chosen cloud model, rather than forcing the local model to handle them.
+Use it for summarization, translation, rewriting, code review, text embedding, or any batch where inputs are fixed, outputs can be checked, and tasks are independent. Long-tail failures go to `fallback.jsonl` for backfill by a cloud model you choose.
 
 ## Why It's Needed
 
-The limitations of local models are not "insufficient intelligence," but rather small context windows, slow cold starts, and timeouts on long tasks. Putting them directly into an agent loop encounters two problems:
+Local models are limited by small context windows, slow cold starts, and timeouts on long jobs. An agent loop adds two problems:
 
-- A single agent request may reach tens of thousands or even hundreds of thousands of tokens, causing immediate 400 errors with local windows of 4k/8k/16k;
-- Even if they fit, re-sending history in every round amplifies latency to the minute level.
+- A single agent request can reach tens of thousands or hundreds of thousands of tokens. Local 4k/8k/16k windows return 400 immediately.
+- When a request does fit, resending history every round pushes latency into minutes.
 
-Batch processing does not require these. Tasks are independent, prompts are fixed, and results can be structurally validated. `local-worker` focuses engineering efforts on four things: **no overflow, no wasted requests, resumable, and verifiable**.
+Batch work avoids both. Tasks are independent, prompts are fixed, and outputs can be structurally validated. local-worker handles four engineering problems: staying under the context limit, avoiding wasted requests, resuming after interruption, and validating results.
 
 ## Features
 
@@ -26,11 +26,11 @@ Batch processing does not require these. Tasks are independent, prompts are fixe
 - **Sentence-Boundary-Safe Chunking**: Prioritizes splitting at sentence boundaries; degrades to punctuation/code points only for excessively long sentences; never splits surrogate pairs or cuts mid-sentence.
 - **Local Auto-Calibration**: `calibrate` measures current model token ratios, template overhead, and generation speed, saving results to local config; no code changes needed when switching machines.
 - **Semantic Spot Checks**: Includes a set of 12 fact/constraint-based test cases with an auto-scoring script to distinguish between "runs" and "says correctly".
-- **Model Grouping**: Tasks for the same model execute consecutively to reduce GPU memory swapping; embedding tasks are grouped separately.
+- **Model grouping**: Same-model tasks run together to reduce GPU memory swaps. Embedding tasks are also grouped by model.
 - **Dynamic Timeout**: Maintains exponential moving average based on `model|kind`, adjusts thresholds according to output budget, and excludes cold-start loading time.
-- **Structured Output**: Supports Ollama's `format:"json"` and JSON Schema; validates required fields, length, and points structure.
+- **Structured output**: Supports Ollama's `format:"json"` and JSON Schema. It checks task-level `required`, schema-level `required`, lengths, and points structure.
 - **Qualifier Risk Marking**: Injects rules for "retain possibility", "usually", and "conditional" into rewrite/summary tasks, marking suspicious outputs in `meta.qualifier_risk`.
-- **Resume from Breakpoint**: Determines if content has been processed via SHA-1 hash of input; simply re-run after interruption.
+- **Resume**: Skips finished work by the input SHA-1 hash. This applies to chat and embedding tasks.
 - **Backfill Queue**: Failed tasks are written to `fallback.jsonl` for completion by an external cloud service; backfill is not a hidden retry mechanism.
 - **Zero Runtime Dependencies**: Uses only Node.js standard library and Ollama HTTP API.
 
@@ -39,7 +39,7 @@ Batch processing does not require these. Tasks are independent, prompts are fixe
 - Node.js **18 or higher**.
 - A running [Ollama](https://ollama.com/) service.
 - At least one chat model; prepare an embedding model if you plan to run embedding tasks.
-- No need for `npm install`; the repository has no runtime dependencies.
+- You do not need `npm install`; the repository has no runtime dependencies.
 
 The reference environment is a Windows laptop with 12GB of VRAM, using `gpt-oss-20b:4k`, `qwen2.5-coder:14b-16k`, and `bge-m3:latest`. Smaller models can also be used; simply adjust `model` in the tasks accordingly.
 
@@ -120,7 +120,7 @@ preflight ──► over limit? ──yes──► chunk (map) ──► run eac
 
 ## Task Contract
 
-`tasks.jsonl` — one task per line:
+`tasks.jsonl`: one task per line:
 
 | Field | Required | Description |
 |---|---|---|
@@ -130,7 +130,7 @@ preflight ──► over limit? ──yes──► chunk (map) ──► run eac
 | `input` | Yes | Input file path relative to repository root |
 | `system` | No | Task instruction. **Prompts must be written here**; kind will not generate them for you |
 | `format` / `schema` | No | `"json"` or JSON Schema, enables structured output |
-| `required` | No | List of required fields; missing fields cause failure |
+| `required` | No | Task-level required fields; `schema.required` is also enforced |
 | `limits` | No | Overrides default output limit, e.g., `{"summary":80}`; `null` disables length validation for this kind |
 | `params` | No | `num_predict` / `temperature` / `seed` |
 | `think` | No | `false` / `"low"` / `"high"`; gpt-oss recommended `"low"` |
@@ -148,7 +148,7 @@ Success result:
 {"id":"ex-summary","kind":"summary","status":"ok","model":"gpt-oss-20b:4k","input_sha1":"…","output":{"summary":"…","points":["…"]},"meta":{"attempts":1,"time_ms":2912,"tok_per_s":46.1}}
 ```
 
-On failure `status:"error"`, with `error.code` (e.g., `context_overflow`, `timeout`, `json_invalid`, `input_missing`) and `needed` / `available`.
+On failure, `status:"error"` and `error.code` (for example `context_overflow`, `timeout`, `schema_invalid`, `invalid_json_response`, `input_missing`), plus `needed` / `available`.
 
 ## Fallback: Hand off the long tail to the cloud
 
@@ -238,7 +238,7 @@ We tried it; it does not work: an agent single request consumes approximately 95
 ```text
 local-worker/
 ├── .github/
-│   ├── workflows/ci.yml     # Node 18/20 syntax checks, contract and mock tests
+│   ├── workflows/ci.yml     # Node 18/20 syntax checks, contract, mock and regression tests
 │   └── ISSUE_TEMPLATE/      # bug and benchmark report templates
 ├── src/
 │   ├── contracts.mjs        # shared token estimate, runtime config, length/points/qualifier checks
@@ -263,7 +263,9 @@ local-worker/
 │   ├── chunk.test.mjs       # chunk boundaries and surrogate pairs
 │   ├── calibrate.test.mjs   # calibration merge
 │   ├── eval.test.mjs        # semantic scoring
-│   └── mock-ollama.test.mjs # local mock Ollama integration test
+│   ├── mock-ollama.test.mjs # local mock Ollama integration test
+│   ├── orchestrator.test.mjs # exit code, dimension, schema.required
+│   └── embed.test.mjs       # multi-model embeddings and hash resume
 ├── tasks.example.jsonl      # 3 minimal tasks
 ├── package.json
 ├── README.md
@@ -274,7 +276,7 @@ local-worker/
 └── LICENSE
 ```
 
-The tree lists only the main files and does not expand all 41 files under `benchmarks/` or the 4 examples under `examples/`. The complete list of 73 tracked files is `git ls-files`.
+The tree lists only the main files and does not expand all 41 files under `benchmarks/` or the 4 examples under `examples/`. The complete list of 75 tracked files is `git ls-files`.
 
 ## Development
 
@@ -293,6 +295,8 @@ node test/chunk.test.mjs
 node test/calibrate.test.mjs
 node test/eval.test.mjs
 node test/mock-ollama.test.mjs
+node test/orchestrator.test.mjs
+node test/embed.test.mjs
 ```
 
 For real end-to-end verification, run `out-demo` using `tasks.example.jsonl`. See more conventions in [CONTRIBUTING.md](CONTRIBUTING.md).

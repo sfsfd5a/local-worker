@@ -24,3 +24,5 @@ jobs:
       - run: node test/calibrate.test.mjs
       - run: node test/eval.test.mjs
       - run: node test/mock-ollama.test.mjs
+      - run: node test/orchestrator.test.mjs
+      - run: node test/embed.test.mjs

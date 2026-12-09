@@ -7,7 +7,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, validateOutput } from "./contracts.mjs";
+import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, validateOutput } from "./contracts.mjs";
 import { splitText } from "./chunk.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
@@ -69,7 +69,7 @@ async function runWorker(tasksRel, outRel, label) {
   if (args.force) argv.push("--force");
   if (args.trustExisting) argv.push("--trust-existing");
   process.argv = argv;
-  const mod = await import("./worker.mjs?phase=" + encodeURIComponent(label + "-" + outRel));
+  const mod = await import("./worker.mjs?phase=" + encodeURIComponent(label + "-" + outRel + "-" + ROOT + "-" + Date.now() + "-" + Math.random()));
   await mod.main();
   const code = process.exitCode || 0;
   process.exitCode = 0;
@@ -106,9 +106,22 @@ async function main() {
     const text = task.kind === "embed" ? "" : await fs.readFile(path.resolve(ROOT, task.input), "utf8").catch(() => "");
     task._excerpt = (text || "").slice(0, 60).replace(/\s+/g, " ");
     if (task.kind === "embed" || !text) { normal.push(task); continue; }
-    const info = await modelCtx(task.model);
+    let info;
+    try {
+      info = await modelCtx(task.model);
+    } catch {
+      // 单条模型缺失不能终止整批；交给 worker 落该条的 model_missing。
+      normal.push(task);
+      continue;
+    }
     const budget = budgetFor(task, info);
-    if (estTokens(text) > budget) oversized.push({ task, text, budget: Math.floor(budget * CHUNK_SAFETY) });
+    const chunkBudget = Math.floor(budget * CHUNK_SAFETY);
+    if (!Number.isFinite(chunkBudget) || chunkBudget < 1) {
+      // 预算不足时交给 worker 的 precheck 报 context_overflow，避免 splitText 抛 TypeError。
+      normal.push(task);
+      continue;
+    }
+    if (estTokens(text) > budget) oversized.push({ task, text, budget: chunkBudget });
     else normal.push(task);
   }
   console.log("[plan] normal=" + normal.length + " oversized=" + oversized.length);
@@ -171,6 +184,21 @@ async function main() {
           ((outputLimitFor(p.task) || {}).summary ? " summary 字段必须不超过 " + outputLimitFor(p.task).summary + " 个字符。" : ""),
         params: Object.assign({}, p.task.params, { num_predict: 1536 }) }));
       merges.push({ id: p.id, mergeId: mid, kind: "json" });
+    } else if (p.task.kind === "rewrite") {
+      // 长 rewrite 不能把各块直接拼起来再套 150 字上限，必须让模型合并压缩。
+      const text = outs.map((o) => o.text || "").join("\n\n");
+      const rel = "work/" + p.id + ".merge.txt";
+      await fs.writeFile(path.resolve(ROOT, rel), text, "utf8");
+      const mid = p.id + "-m";
+      const limit = (outputLimitFor(p.task) || {}).text || 150;
+      mergeTasks.push(Object.assign({}, p.task, {
+        id: mid, input: rel,
+        limits: p.task.limits === undefined ? { text: limit } : p.task.limits,
+        system: "把下面多段改写稿合并成一篇，保留事实和限定词；只输出正文。" +
+          " 合并后必须不超过 " + limit + " 个字符，不要解释。",
+        params: Object.assign({}, p.task.params, { num_predict: 900 }),
+      }));
+      merges.push({ id: p.id, mergeId: mid, kind: "text-model" });
     } else {
       merges.push({ id: p.id, kind: "text", text: outs.map((o) => o.text || "").join("\n\n"), chunks: outs.length });
     }
@@ -245,20 +273,29 @@ async function main() {
       qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null })),
   });
   console.log(report.split("\n").slice(0, 26).join("\n"));
+  // 最终退出码以落盘后的 rows 为准，不能用中间 worker 的 exitCode。
+  if (batchExitCode(stats)) process.exitCode = 1;
+}
+
+function batchExitCode(stats) {
+  return stats && stats.error > 0 ? 1 : 0;
 }
 
 function verify(task, rec) {
   const m = Object.assign({}, rec.meta || {});
   if (task.kind === "embed") {
     const v = rec.output && rec.output.vector;
-    m.verified = Array.isArray(v) && v.length === 1024;
+    const expected = Number(task.dim || task.params?.dim || 0);
+    m.verified = Array.isArray(v) && v.length > 0 &&
+      (!Number.isFinite(expected) || expected <= 0 || v.length === expected);
+    m.dim = Array.isArray(v) ? v.length : null;
     if (!m.verified) { rec.status = "error"; rec.error = { code: "bad_embedding" }; }
     rec.meta = m;
     return rec;
   }
   if (task.format === "json" || task.schema) {
     const o = rec.output || {};
-    const miss = (task.required || []).filter((k) => !(k in o));
+    const miss = requiredFieldsFor(task).filter((k) => !(k in o));
     m.verified = miss.length === 0;
     if (miss.length) {
       rec.status = "error"; rec.error = { code: "schema_invalid", message: "missing " + miss.join(",") };
@@ -360,4 +397,6 @@ function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fall
   return L.join("\n");
 }
 
-main().catch((e) => { console.error("fatal", e); process.exit(2); });
+const isDirect = process.argv[1] && /orchestrator\.mjs$/.test(process.argv[1]);
+if (isDirect) main().catch((e) => { console.error("fatal", e); process.exit(2); });
+export { main, batchExitCode, verify };

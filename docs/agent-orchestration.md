@@ -48,12 +48,12 @@
 - agent 的 bash/终端工具执行 `node src/orchestrator.mjs`；
 - 补位由编排端的云端模型完成，也可以通过 `scripts/cloud-fallback.example.mjs` 接外部 API；
 - 全程不需要额外权限，除了读写工作目录；
-- 在 CI 中，建议只跑 `node --check` 和 `node test/contracts.test.mjs`；真实 Ollama 端到端测试需要自托管 runner 和模型缓存。
+- CI 跑 `node --check` 和全部 `node:test`；真实 Ollama 端到端测试需要自托管 runner 和模型缓存。
 
 ## 最小验收清单
 
 - [ ] `report.md` 中 summary 的 ok 数符合预期；
-- [ ] failures 按 `context_overflow` / `timeout` / `json_invalid` 分类看过；
+- [ ] failures 按 `context_overflow` / `timeout` / `schema_invalid` / `invalid_json_response` 分类看过；
 - [ ] `fallback.jsonl` 为空，或已按契约补位并收口；
 - [ ] 抽检若干条输出，确认不是“结构合法但内容胡说”；
 - [ ] 没有把 `--trust-existing` 用在普通重跑上。
