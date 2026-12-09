@@ -3,7 +3,7 @@
  * 云端补位示例（OpenAI 兼容接口）。
  *
  * 读 out/fallback.jsonl 里每一条失败任务，按任务原来的 system / schema 交给云端模型，
- * 结果写回 out/<id>.json，最后用 worker --trust-existing 收口。
+ * 结果写回 out/<id>.json（provenance: "cloud"），最后用 worker --trust-provenance=cloud 收口。
  *
  * 用法:
  *   CLOUD_BASE_URL=https://api.example.com/v1 \
@@ -12,17 +12,20 @@
  *   node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batch
  *
  * 注意：本脚本不修改 fallback.jsonl。收口（把已解决的条目移出队列）由
- *   node src/worker.mjs --tasks ... --out ... --trust-existing
+ *   node src/worker.mjs --tasks ... --out ... --trust-provenance=cloud
  * 完成，这样“谁解决了哪条”只在一处记账。
  */
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
+import { validateOutput, requiredFieldsFor, assertCloudAllowed } from "../src/contracts.mjs";
+import { appendAudit } from "../src/audit.mjs";
 
 const args = parse(process.argv.slice(2));
 const ROOT = path.resolve(args.root || ".");
 const TASKS = path.resolve(ROOT, args.tasks || "tasks-batch.jsonl");
 const OUT = path.resolve(ROOT, args.out || "out-batch");
+const POLICY = await readJson(path.join(ROOT, "approvals", "policy.json"), null);
 
 const BASE = (process.env.CLOUD_BASE_URL || "").replace(/\/+$/, "");
 const KEY = process.env.CLOUD_API_KEY || "";
@@ -98,6 +101,8 @@ async function atomicWrite(p, text) {
   await fs.rename(tmp, p);
 }
 
+const audit = (rec) => appendAudit(path.join(ROOT, "approvals"), rec);
+
 async function main() {
   await fs.mkdir(OUT, { recursive: true });
 
@@ -111,7 +116,7 @@ async function main() {
   }
 
   const selected = queue.filter((e) => !args.ids || args.ids.includes(e.id));
-  let resolved = 0, remaining = 0;
+  let resolved = 0, remaining = 0, blocked = 0;
 
   for (const entry of selected) {
     const task = byId.get(entry.id);
@@ -125,22 +130,36 @@ async function main() {
     try { inputText = await fs.readFile(path.resolve(ROOT, task.input), "utf8"); }
     catch { console.warn("[skip] 输入缺失: " + task.input); remaining++; continue; }
 
+    const approval = await readJson(path.join(ROOT, "approvals", entry.id + ".json"), null);
+    const gate = assertCloudAllowed(task, approval, sha1(inputText), POLICY);
+    if (!gate.ok) {
+      blocked++;
+      console.warn("[blocked] " + entry.id + " " + gate.code + ": " + gate.reason);
+      await audit({ at: new Date().toISOString(), action: "cloud_blocked", id: entry.id, code: gate.code });
+      continue;
+    }
+
     try {
       const wantsJson = task.format === "json" || !!task.schema;
       const raw = await callModel({ system: task.system, user: inputText, json: wantsJson });
-      let output = raw;
+      let output;
       if (wantsJson) {
         output = parseJsonLoose(raw);
-        for (const k of task.required || []) {
-          if (!(k in output)) throw new Error("缺少必填字段: " + k);
-        }
+        const miss = requiredFieldsFor(task).filter((k) => !(k in output));
+        if (miss.length) throw new Error("缺少必填字段: " + miss.join(","));
+      } else {
+        output = { text: raw.trim() };
       }
+      const check = validateOutput(task, output);
+      if (!check.ok) throw new Error(check.errors.map((x) => x.field + ": " + x.message).join("; "));
       const record = {
         id: task.id,
         kind: task.kind,
         status: "ok",
         model: task.model,
         input_sha1: sha1(inputText),
+        provenance: "cloud",
+        classification: task.classification || "secret",
         output,
         meta: { source: "cloud-fallback", cloud_model: MODEL, finished_at: new Date().toISOString() },
       };
@@ -153,11 +172,11 @@ async function main() {
     }
   }
 
-  console.log("\n补位完成：成功 " + resolved + "，仍失败 " + remaining + "（队列共 " + queue.length + "）");
-  if (remaining === 0) {
-    console.log("收口: node src/worker.mjs --tasks " + args.tasks + " --out " + args.out + " --trust-existing");
+  console.log("\n补位完成：成功 " + resolved + "，仍失败 " + remaining + "，被门禁阻断 " + blocked + "（队列共 " + queue.length + "）");
+  if (remaining === 0 && blocked === 0) {
+    console.log("收口: node src/worker.mjs --tasks " + args.tasks + " --out " + args.out + " --trust-provenance=cloud");
   }
-  return remaining === 0 ? 0 : 1;
+  return (remaining === 0 && blocked === 0) ? 0 : 1;
 }
 
 process.exitCode = await main();

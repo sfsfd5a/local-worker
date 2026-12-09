@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { charCount, outputLimitFor, qualifierRisk, validateOutput, withQualifierRule } from "../src/contracts.mjs";
+import { assertCloudAllowed, charCount, outputLimitFor, qualifierRisk, validateOutput, withQualifierRule } from "../src/contracts.mjs";
 
 test("charCount 按码点而不是 UTF-16 单元计数", () => {
   assert.equal(charCount("中文"), 2);
@@ -77,4 +77,80 @@ test("非字符串或缺字段明确报错", () => {
   const bad = validateOutput({ kind: "rewrite" }, { text: null });
   assert.equal(bad.ok, false);
   assert.equal(bad.errors[0].code, "missing_text");
+});
+
+test("云端门禁：未声明 cloud_allowed 一律拒绝", () => {
+  const g = assertCloudAllowed({ id: "t1", classification: "public" }, null, "h");
+  assert.equal(g.ok, false);
+  assert.equal(g.code, "cloud_not_allowed");
+});
+
+test("云端门禁：无审批也无策略时拒绝", () => {
+  const g = assertCloudAllowed({ id: "t1", classification: "internal", cloud_allowed: true }, null, "h");
+  assert.equal(g.ok, false);
+  assert.equal(g.code, "policy_not_covered");
+});
+
+test("云端门禁：策略覆盖分类与路径时放行", () => {
+  const task = { id: "t1", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
+  const policy = { allowed_classes: ["internal"], path_prefixes: ["reports/"], expires_at: new Date(Date.now() + 60000).toISOString() };
+  const g = assertCloudAllowed(task, null, "h", policy);
+  assert.equal(g.ok, true);
+  assert.equal(g.via, "policy");
+});
+
+test("云端门禁：策略分类或路径不符时拒绝", () => {
+  const task = { id: "t1", classification: "internal", cloud_allowed: true, input: "secrets/a.txt" };
+  const policy = { allowed_classes: ["internal"], path_prefixes: ["reports/"] };
+  assert.equal(assertCloudAllowed(task, null, "h", policy).code, "policy_path_denied");
+  assert.equal(assertCloudAllowed({ ...task, input: "reports/a.txt" }, null, "h", { ...policy, allowed_classes: ["public"] }).code, "policy_class_denied");
+});
+
+test("云端门禁：过期策略拒绝", () => {
+  const task = { id: "t1", classification: "internal", cloud_allowed: true, input: "reports/a.txt" };
+  const policy = { allowed_classes: ["internal"], expires_at: new Date(Date.now() - 1000).toISOString() };
+  assert.equal(assertCloudAllowed(task, null, "h", policy).code, "policy_expired");
+});
+
+test("云端门禁：批次审批匹配 task.batch 时放行", () => {
+  const task = { id: "t1", batch: "b1", classification: "internal", cloud_allowed: true };
+  const ap = { scope: "batch", batch: "b1", expires_at: new Date(Date.now() + 60000).toISOString() };
+  assert.equal(assertCloudAllowed(task, ap, "h").ok, true);
+  assert.equal(assertCloudAllowed({ ...task, batch: "b2" }, ap, "h").code, "approval_scope_mismatch");
+});
+
+test("云端门禁：分类审批只覆盖同分类，secret 仍需逐任务", () => {
+  const ap = { scope: "class", classification: "internal", expires_at: new Date(Date.now() + 60000).toISOString() };
+  assert.equal(assertCloudAllowed({ id: "t1", classification: "internal", cloud_allowed: true }, ap, "h").ok, true);
+  const secret = { id: "t1", classification: "secret", cloud_allowed: true };
+  assert.equal(assertCloudAllowed(secret, ap, "h").code, "approval_scope_mismatch");
+  const secretAp = { scope: "class", classification: "secret" };
+  assert.equal(assertCloudAllowed(secret, secretAp, "h").code, "secret_needs_approval");
+});
+
+test("云端门禁：未知 scope 拒绝", () => {
+  const ap = { scope: "team", id: "t1", sha1: "h" };
+  assert.equal(assertCloudAllowed({ id: "t1", classification: "internal", cloud_allowed: true }, ap, "h").code, "approval_scope_invalid");
+});
+
+test("云端门禁：secret 需要审批记录", () => {
+  const g = assertCloudAllowed({ id: "t1", classification: "secret", cloud_allowed: true }, null, "h");
+  assert.equal(g.ok, false);
+  assert.equal(g.code, "secret_needs_approval");
+});
+
+test("云端门禁：审批必须绑定同一输入哈希", () => {
+  const task = { id: "t1", classification: "secret", cloud_allowed: true };
+  const ap = { id: "t1", sha1: "other", expires_at: new Date(Date.now() + 60000).toISOString() };
+  const g = assertCloudAllowed(task, ap, "h");
+  assert.equal(g.ok, false);
+  assert.equal(g.code, "approval_scope_mismatch");
+});
+
+test("云端门禁：过期审批拒绝，合法审批放行", () => {
+  const task = { id: "t1", classification: "secret", cloud_allowed: true };
+  const expired = { id: "t1", sha1: "h", expires_at: new Date(Date.now() - 1000).toISOString() };
+  assert.equal(assertCloudAllowed(task, expired, "h").code, "approval_expired");
+  const ok = { id: "t1", sha1: "h", expires_at: new Date(Date.now() + 60000).toISOString() };
+  assert.equal(assertCloudAllowed(task, ok, "h").ok, true);
 });

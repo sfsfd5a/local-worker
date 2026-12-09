@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.1 — 审批门禁
+
+- 任务契约新增 `cloud_allowed`（默认 `false`）；没有显式声明的任务不会被任何云端入口发送。
+- `contracts.mjs` 新增 `assertCloudAllowed(task, approval, sha)`，所有云端入口共用；错误码 `cloud_not_allowed`、`secret_needs_approval`、`approval_scope_mismatch`、`approval_expired`。
+- `fallback.mjs` 新增 `--approve`、`--revoke`、`--list-pending`；审批记录写 `approvals/<id>.json`（绑定 `input_sha1` 与过期时间），审计写 `approvals/audit.jsonl`。
+- `--show` 对 `secret` 任务默认拒绝打印正文，需显式 `--allow-secret-show`，并记审计。
+- `--import` 写回前强制走门禁；未授权、过期或哈希不符一律退出码 2。
+- `cloud-fallback.example.mjs` 发送前走同一门禁，被拒任务计入 `blocked`。
+- `report.json` 新增 `cloud_blocked_count`、`pending_approval_count`；`report.md` 增加门禁统计行。
+- 新增 `approvals/policy.json` 策略预授权：按 `allowed_classes` / `path_prefixes` / `expires_at` 放行非 secret 任务；secret 始终需要逐条审批。
+- 新增 `src/audit.mjs`：审计记录带 HMAC-SHA256 签名（`approvals/audit.key`，0600），超过 5MB 自动轮转。
+- 审批 scope 支持 `task`（默认）/ `batch` / `class`；`secret` 只接受逐任务审批。
+- `--show` 的审计记录增加 `actor`（默认系统用户名，`--actor` 可覆盖）。
+- 策略预授权默认关闭：`policy.json` 需 `enabled: true` 且运行时显式 `--allow-policy`。
+
+## 0.4.0 — 数据分级与人工补位
+
+- `report.json` 增加 `schema_version: 1`；结果文件增加 `provenance`（`local` / `cloud`）。
+- 结果与报告增加 `classification`（`public` / `internal` / `secret`，缺省 `secret`）。
+- `fallback.jsonl` 改为最小补位清单：`{id, kind, model, input_sha1, classification, reason, timeout_ms}`，不再包含输入路径与自由文本错误消息；需要路径时显式加 `--include-path-in-manifest`。
+- 续跑与 reconcile 统一走 `isTrusted()`：`provenance: "cloud"` 的结果默认不被信任，必须显式 `--trust-provenance=cloud`。
+- `report.md` 增加补位表（id / kind / 分类 / 原因 / 输入）。
+- 新增 `src/fallback.mjs`：`--show <id>` 打印可直接粘贴给云端的 system/user/输出要求；`--import <id> <文件>` 重新校验长度、结构、必填字段与输入哈希后写回（`provenance: "cloud"`，并追加 `fallback-resolved.jsonl`）。
+- 行为变化：`--trust-existing` 只跳过哈希校验，不再顺带信任云端写回的结果。
+
 ## 0.3.2 — 可靠性修复
 
 - 修复有失败任务时 orchestrator 仍退出 0 的问题；最终 `fallback` 非空时退出码为 1。

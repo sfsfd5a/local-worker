@@ -31,7 +31,7 @@ local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 
 - **结构化输出**：支持 Ollama 的 `format:"json"` 和 JSON Schema，校验任务级 `required`、JSON Schema 的 `required`、长度和 points 结构。
 - **限定词风险标记**：rewrite/summary 注入“保留可能、通常、条件”的规则，并在 `meta.qualifier_risk` 中标记可疑输出。
 - **断点续跑**：按输入内容的 SHA-1 判断是否已处理，chat 与 embedding 都适用；中断后直接重跑即可。
-- **补位队列**：失败任务写入 `fallback.jsonl`，由外部云端补齐；补位不是隐藏的重试。
+- **补位队列**：失败任务写入最小化的 `fallback.jsonl`（不含路径与错误原文），用 `src/fallback.mjs` 取 prompt、导入结果；补位不是隐藏的重试。
 - **零运行时依赖**：只用 Node.js 标准库和 Ollama HTTP API。
 
 ## 要求
@@ -152,19 +152,73 @@ tasks.jsonl
 
 ## 补位：把长尾交给云端
 
-orchestrator **不会**自己调用云端。它只把失败任务写进 `out-batch/fallback.jsonl`。补位是一个显式的外部动作，这样“本地优先”才不会被悄悄替换成“云端优先”。
+local-worker 不追求无人值守：**人在环路是特性，不是缺陷**。需要“跑完自己交代、失败自己补位”的场景，用 supervisor（B），不要在这里加自动降级。
+
+orchestrator **不会**自己调用云端。它只把失败任务写进 `out-batch/fallback.jsonl`，而且清单是最小化的：`id / kind / model / input_sha1 / classification / reason`，不含输入路径、正文和错误原文。补位是显式的外部动作，这样“本地优先”才不会被悄悄替换成“云端优先”。
 
 最小流程：
 
-1. 读 `out-batch/report.md` 的 summary、failures 和 fallback 三节；
-2. 用任意 OpenAI 兼容接口按原 `system` / `schema` / `required` 生成结果，写到 `out-batch/<id>.json`，并写入正确的 `input_sha1`；
-3. 用 worker 收口：
+1. 看 `out-batch/report.md` 的「补位清单」表（id / kind / 分类 / 原因 / 输入）；
+2. 取一条的完整 prompt（system + user + 输出要求，只打在终端）：
 
 ```bash
-node src/worker.mjs --tasks tasks-batch.jsonl --out out-batch --trust-existing
+node src/fallback.mjs --show bs-004 --tasks tasks-batch.jsonl
 ```
 
-仓库提供了一个可运行的骨架：
+3. 把云端结果保存成文件，导入时重新校验长度、结构、必填字段和输入哈希：
+
+```bash
+node src/fallback.mjs --import bs-004 result.txt --tasks tasks-batch.jsonl --out out-batch
+```
+
+导入会写入 `out-batch/<id>.json`，带 `provenance:"cloud"` 与 `input_sha1`，并追加 `fallback-resolved.jsonl`。默认续跑**不会**跳过这类结果，必须显式放行：
+
+```bash
+node src/worker.mjs --tasks tasks-batch.jsonl --out out-batch --trust-provenance=cloud
+```
+
+> `--trust-existing` 仍然只跳过哈希校验；它不再顺带信任 `provenance:"cloud"` 的结果。云端写回必须用 `--trust-provenance=cloud`，否则等于把“补位端写坏了”变成“本地产出 ok”。
+
+`--include-path-in-manifest` 默认关闭；开启后清单重新带 `input` 路径，适合“这台机器只有我一个人”的场景。
+
+### 审批：默认拒绝
+
+`cloud_allowed` 默认 `false`——任务行里没有显式写 `"cloud_allowed": true`，任何云端入口都不会发送它。`secret` 任务还需要一条绑定输入哈希的审批记录：
+
+```bash
+node src/fallback.mjs --approve bs-004 --tasks tasks-batch.jsonl --ttl-hours 24
+node src/fallback.mjs --list-pending --tasks tasks-batch.jsonl --out out-batch
+node src/fallback.mjs --revoke bs-004
+```
+
+审批写 `approvals/<id>.json`（id / sha1 / classification / 过期时间），审计写 `approvals/audit.jsonl`。输入内容一变，审批自动失效。`--show` 对 `secret` 默认只打印 id、哈希和分类，必须加 `--allow-secret-show` 才显示正文，并记一条审计。
+
+非 `secret` 任务可以用策略批量预授权，避免逐条签。`approvals/policy.json`：
+
+```json
+{
+  "approved_by": "local-user",
+  "expires_at": "2026-12-16T00:00:00.000Z",
+  "allowed_classes": ["public", "internal"],
+  "path_prefixes": ["reports/", "in/public/"]
+}
+```
+
+策略只覆盖非 `secret`；`secret` 永远需要逐条审批。审计每行带 HMAC-SHA256 签名（密钥 `approvals/audit.key`，首次运行生成、权限 0600），超过 5MB 自动轮转到 `audit-<时间>.jsonl`。
+
+审批令牌有三种 scope，默认逐任务：
+
+```bash
+node src/fallback.mjs --approve bs-004                        # 单任务，绑定 input_sha1
+node src/fallback.mjs --approve bs-004 --scope batch --batch b1
+node src/fallback.mjs --approve bs-004 --scope class          # 只对非 secret
+```
+
+批次与分类审批靠 `batch` 字段或 `classification` 匹配，不绑定单个哈希；`secret` 只接受单任务审批。审计记录带 `actor`（默认操作系统用户名，可用 `--actor` 覆盖），`--show` 的 `show` / `show_blocked` 记录能回答“谁、何时、看了哪条 secret 的 prompt”。
+
+策略预授权默认**关闭**：`policy.json` 里的 `enabled: true` 只是声明，运行时还必须显式加 `--allow-policy` 才生效。
+
+仓库还提供一个可运行的骨架，接任意 OpenAI 兼容接口：
 
 ```bash
 CLOUD_BASE_URL=https://api.example.com/v1 \
@@ -172,8 +226,6 @@ CLOUD_API_KEY=sk-… \
 CLOUD_MODEL=your-model \
 node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batch
 ```
-
-> `--trust-existing` 会信任任何 `status:"ok"` 的既有结果，不校验 `input_sha1`。只应在“确认结果来自补位端”时使用；日常重跑不要加这个参数。
 
 补位应该是长尾，不是常态。如果 fallback 占比超过 10%，先检查预检、模型选择和超时配置，而不是直接加大云端配额。
 
@@ -225,7 +277,8 @@ cat out-semantic/semantic-report.md
 - **改写没有最低长度契约**。150 字是上限，不是必须写满；当前 20 条回归成品为 57–125 字，其中 18 条低于 100 字。
 - **限定词保真未清零**。25 条回归本次有 5 条被标记为风险（历史 2–5 条）：把“应”改成“一定”，或丢掉“不一定”。极端长度兜底可能牺牲限定词；该标记是启发式，不是语义验收。
 - **points 结构校验不等于语义合格**。它只检查条数、单项长度和拼接字符，不判断要点是否重复、遗漏或与 summary 脱节。
-- **`--trust-existing` 是一个信任开关**，不校验输入哈希；不要在普通重跑中使用。
+- **`--trust-existing` 只跳过哈希校验，且不信任 `provenance:"cloud"`**；云端结果必须用 `--trust-provenance=cloud`。`classification` 缺省 `secret`，`cloud_allowed` 缺省 `false`，两者都不满足时不会自动补位。
+- **`fallback.mjs` 与 worker 的 prompt 组装是两份代码**。都调用 `withQualifierRule`，但拼装逻辑重复；worker 改提示词后需要同步，否则 `--show` 给出的 prompt 会漂。
 - **切块仍会丢跨块上下文**。句子边界和码点安全解决的是“不切断”，不是“合并后语义完整”；长文摘要的跨块指代和全局结构仍可能丢失。
 - **没有实现 Web UI 或数据库**。所有状态都在 JSON 文件和输入哈希里。
 

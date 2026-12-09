@@ -31,6 +31,8 @@ function parse(argv) {
     else if (a === "--timeout-factor") o.timeoutFactor = Number(argv[++i]);
     else if (a === "--force") o.force = true;
     else if (a === "--trust-existing") o.trustExisting = true;
+    else if (a === "--trust-provenance") o.trustCloud = argv[++i] === "cloud";
+    else if (a === "--include-path-in-manifest") o.includePath = true;
   }
   return o;
 }
@@ -68,6 +70,7 @@ async function runWorker(tasksRel, outRel, label) {
   if (args.timeoutFactor) argv.push("--timeout-factor", String(args.timeoutFactor));
   if (args.force) argv.push("--force");
   if (args.trustExisting) argv.push("--trust-existing");
+  if (args.trustCloud) argv.push("--trust-provenance", "cloud");
   process.argv = argv;
   const mod = await import("./worker.mjs?phase=" + encodeURIComponent(label + "-" + outRel + "-" + ROOT + "-" + Date.now() + "-" + Math.random()));
   await mod.main();
@@ -247,9 +250,12 @@ async function main() {
   }
 
   const fallback = rows.filter((r) => r.rec.status !== "ok").map((r) => ({
-    id: r.task.id, kind: r.task.kind, model: r.task.model, input: r.task.input,
+    id: r.task.id, kind: r.task.kind, model: r.task.model,
+    ...(args.includePath ? { input: r.task.input } : {}),
+    input_sha1: r.rec.input_sha1 || r.task.__sha || null,
+    classification: r.task.classification || "secret",
+    cloud_allowed: r.task.cloud_allowed === true,
     reason: (r.rec.error && r.rec.error.code) || "error",
-    message: (r.rec.error && r.rec.error.message) || null,
     timeout_ms: (r.rec.error && r.rec.error.timeout_ms) || null,
   }));
   if (fallback.length) {
@@ -263,13 +269,32 @@ async function main() {
   const stats = summarize(rows);
   const step = Math.max(1, Math.floor(rows.length / 12));
   const spot = rows.filter((r) => r.rec.status === "ok").filter((_, i) => i % step === 0).slice(0, 12);
-  const report = renderReport(stats, rows, spot, normalSummary, chunkSummary, merges, Date.now() - t0, fallback);
+  const fallbackReport = fallback.map((f) => {
+    const row = rows.find((r) => r.task.id === f.id);
+    return { ...f, input: row ? row.task.input : null };
+  });
+  let cloudBlocked = 0, pendingApproval = 0;
+  const approvalsDir = path.resolve(ROOT, "approvals");
+  for (const f of fallback) {
+    if (!f.cloud_allowed) { cloudBlocked++; continue; }
+    if (f.classification === "secret") {
+      const hasApproval = await fs.access(path.join(approvalsDir, f.id + ".json")).then(() => true).catch(() => false);
+      if (!hasApproval) pendingApproval++;
+    }
+  }
+  const report = renderReport(stats, rows, spot, normalSummary, chunkSummary, merges, Date.now() - t0, fallback, fallbackReport)
+    + "\n云端门禁: 阻断 " + cloudBlocked + " 条（未 cloud_allowed），待审批 " + pendingApproval + " 条\n";
   await fs.writeFile(path.join(OUT, "report.md"), report, "utf8");
   await writeJson(path.join(OUT, "report.json"), {
+    schema_version: 1,
+    cloud_blocked_count: cloudBlocked,
+    pending_approval_count: pendingApproval,
     stats,
     rows: rows.map((r) => ({ id: r.task.id, kind: r.task.kind, model: r.task.model,
       status: r.rec.status, code: (r.rec.error && r.rec.error.code) || null,
       tok_per_s: (r.rec.meta && r.rec.meta.tok_per_s) || null,
+      classification: r.task.classification || "secret",
+      provenance: r.rec.provenance || "local",
       qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null })),
   });
   console.log(report.split("\n").slice(0, 26).join("\n"));
@@ -345,7 +370,7 @@ function summarize(rows) {
     avg_tok_per_s: genMs ? Number((tok / (genMs / 1000)).toFixed(1)) : null };
 }
 
-function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fallback) {
+function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fallback, fallbackReport) {
   const L = [];
   L.push("# 批量压测报告");
   L.push("");
@@ -377,6 +402,16 @@ function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fall
   }
   L.push("云端补位队列: " + (fallback ? fallback.length : 0) + " 条" + (fallback && fallback.length ? "（见 fallback.jsonl）" : ""));
   L.push("");
+  if (fallbackReport && fallbackReport.length) {
+    L.push("| id | kind | 分类 | 原因 | 输入 |");
+    L.push("|---|---|---|---|---|");
+    for (const f of fallbackReport) {
+      L.push("| " + f.id + " | " + f.kind + " | " + (f.classification || "secret") + " | " + f.reason + " | " + (f.input || "?") + " |");
+    }
+    L.push("");
+    L.push("补位前先看上面这张表；导入结果用: node src/fallback.mjs --show <id> / --import <id> <文件>");
+    L.push("");
+  }
   if (normal) L.push("正常批: ok=" + normal.ok + " error=" + normal.error + " skipped=" + normal.skipped + " switches=" + normal.switch_count + " elapsed=" + Math.round(normal.elapsed_ms / 1000) + "s");
   if (chunks) L.push("切块批: ok=" + chunks.ok + " error=" + chunks.error + " switches=" + chunks.switch_count);
   L.push("");

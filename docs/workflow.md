@@ -92,19 +92,40 @@ worker 与 orchestrator 在同一进程内协作，不需要子进程权限。�
 
 ## 5. 云端补位（可选）
 
-只有 `fallback.jsonl` 非空才需要做这一步。这个文件由 orchestrator 在报告阶段汇总失败任务生成；单独跑 worker 不会产生它。每行类似：
+只有 `fallback.jsonl` 非空才需要做这一步。这个文件由 orchestrator 在报告阶段汇总失败任务生成；单独跑 worker 不会产生它。清单是最小化的，每行类似：
 
 ```json
-{"id":"task-001","kind":"summary","model":"your-model","input":"in/task-001.txt","reason":"context_overflow","message":"need 3694, avail 3686","timeout_ms":null}
+{"id":"task-001","kind":"summary","model":"your-model","input_sha1":"…","classification":"secret","reason":"context_overflow","timeout_ms":null}
 ```
 
-补位端的契约只有三条：
+不含输入路径、正文与错误原文；需要路径时加 `--include-path-in-manifest`。
 
-1. 按任务的 `system` + 输入正文生成结果，遵守 `schema` / `required`；
-2. 写 `out-batch/<id>.json`：`{"id","kind","status":"ok","model","input_sha1","output",…}`，`input_sha1` 用输入的 SHA-1；
-3. 不要动 `fallback.jsonl`，收口交给 worker。
+补位端先确认授权：任务行里 `"cloud_allowed": true`；`secret` 任务还要一条审批：
 
-仓库里有一个可运行的骨架，接任何 OpenAI 兼容接口：
+```bash
+node src/fallback.mjs --approve task-001 --ttl-hours 24
+```
+
+审批绑定 `input_sha1`，输入一变即失效；`--revoke` 可撤销，`--list-pending` 查看队列与门禁状态。
+
+非 `secret` 任务可以在 `approvals/policy.json` 里按分类和路径批量预授权（`allowed_classes` / `path_prefixes` / `expires_at`），不必逐条签；`secret` 始终需要逐条审批。策略默认关闭，运行时必须加 `--allow-policy`。
+
+审批 scope 默认 `task`；`--scope batch --batch <name>` 按批次、`--scope class` 按分类（仅非 secret）。审计带 `actor`，可回答谁在何时看了哪条 secret 的 prompt。A 不追求无人值守，人在环路是特性。
+
+补位端只做两件事：
+
+1. 取 prompt：`node src/fallback.mjs --show task-001 --tasks tasks-batch.jsonl`；
+2. 导入结果：`node src/fallback.mjs --import task-001 result.txt --tasks tasks-batch.jsonl --out out-batch`。
+
+导入会重新校验长度、结构、必填字段与输入哈希，写入 `provenance:"cloud"`。然后收口：
+
+```bash
+node src/worker.mjs --tasks tasks-batch.jsonl --out out-batch --trust-provenance=cloud
+```
+
+worker 会读回写的结果，把已解决的条目移到 `fallback-resolved.jsonl`，剩余的留在 `fallback.jsonl`。
+
+也可以直接用仓库里的骨架，接任何 OpenAI 兼容接口：
 
 ```bash
 CLOUD_BASE_URL=https://api.example.com/v1 \
@@ -113,15 +134,7 @@ CLOUD_MODEL=your-model \
 node scripts/cloud-fallback.example.mjs --tasks tasks-batch.jsonl --out out-batch
 ```
 
-然后收口：
-
-```bash
-node src/worker.mjs --tasks tasks-batch.jsonl --out out-batch --trust-existing
-```
-
-worker 会读回写的结果，把已解决的条目移到 `fallback-resolved.jsonl`，剩余的留在 `fallback.jsonl`。
-
-> `--trust-existing` 信任任何 `status:"ok"` 的既有结果，不校验 `input_sha1`。它只该在“确认结果来自补位端”时使用；日常重跑不要加这个参数。
+> `--trust-existing` 只跳过哈希校验，不再信任 `provenance:"cloud"`；云端结果必须用 `--trust-provenance=cloud`。
 
 ## 6. 重跑与断点
 

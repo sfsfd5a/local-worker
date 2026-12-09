@@ -29,6 +29,7 @@ function parseArgs(argv) {
     else if (a === "--timeout") out.timeout = Number(argv[++i]);
     else if (a === "--timeout-factor") out.timeoutFactor = Number(argv[++i]);
     else if (a === "--trust-existing") out.trustExisting = true;
+    else if (a === "--trust-provenance") out.trustCloud = argv[++i] === "cloud";
     else if (a === "--ids") out.ids = String(argv[++i]).split(",").filter(Boolean);
     else if (a === "--no-clean-switch") out.noCleanSwitch = true;
   }
@@ -369,13 +370,15 @@ async function reconcileFallback() {
   for (const e of entries) {
     const rec = await readJson(path.join(OUT_DIR, e.id + ".json"));
     let ok = !!(rec && rec.status === "ok");
+    if (ok && rec.provenance === "cloud" && !args.trustCloud) ok = false;
     // 默认不接受输入已变的旧 ok；只有显式 --trust-existing 才跳过哈希校验。
     if (ok && !args.trustExisting) {
-      if (typeof e.input !== "string") ok = false;
-      else {
-        const current = await fs.readFile(path.resolve(ROOT, e.input), "utf8").catch(() => null);
-        ok = current !== null && rec.input_sha1 === sha1(current);
+      let current = null;
+      if (typeof e.input === "string") {
+        current = await fs.readFile(path.resolve(ROOT, e.input), "utf8").catch(() => null);
       }
+      const want = e.input_sha1 || (current !== null ? sha1(current) : null);
+      ok = !!want && rec.input_sha1 === want;
     }
     if (ok) resolved.push(e); else keep.push(e);
   }
@@ -441,7 +444,7 @@ async function main() {
         t.__sha = sha1(inputText);
         if (!args.force) {
           const prev = await readJson(p);
-          if (prev && prev.status === "ok" && (args.trustExisting || prev.input_sha1 === t.__sha)) {
+          if (isTrusted(prev, t.__sha)) {
             summary.skipped++; continue;
           }
         }
@@ -498,7 +501,7 @@ async function main() {
       task.__sha = sha;
       if (!args.force) {
         const prev = await readJson(p);
-        if (prev && prev.status === "ok" && (args.trustExisting || prev.input_sha1 === sha)) {
+        if (isTrusted(prev, sha)) {
           console.log("[resume] " + task.id);
           summary.skipped++; m.skipped++; m.tasks++; continue;
         }
@@ -552,18 +555,31 @@ async function exists(p) {
   try { await fs.access(p); return true; } catch { return false; }
 }
 
+function isTrusted(prev, sha) {
+  if (!prev || prev.status !== "ok") return false;
+  // 0.3.x 的旧结果没有 provenance，按 local 兼容；云端结果必须显式放行。
+  if (prev.provenance === "cloud" && !args.trustCloud) return false;
+  return args.trustExisting || prev.input_sha1 === sha;
+}
+
 async function readJson(p) {
   try { return JSON.parse(await fs.readFile(p, "utf8")); } catch { return null; }
 }
 
 async function writeResult(task, output, meta, err) {
   const res = { id: task.id, kind: task.kind, status: "ok", model: task.model,
-    input_sha1: task.__sha || null, output, meta };
+    input_sha1: task.__sha || null,
+    provenance: "local",
+    classification: task.classification || "secret",
+    output, meta };
   await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
 }
 
 async function writeError(task, e, attempts) {
   const res = { id: task.id, kind: task.kind, status: "error", model: task.model,
+    input_sha1: task.__sha || null,
+    provenance: "local",
+    classification: task.classification || "secret",
     error: { code: e.code || "error", message: String(e.message || e),
       needed: e.needed ?? null, available: e.available ?? null, timeout_ms: e.timeout_ms ?? null,
       retryable: !!e.retryable, details: e.details ?? null,

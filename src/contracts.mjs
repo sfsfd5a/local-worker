@@ -181,3 +181,64 @@ export function qualifierRisk(input, output) {
   if (addedAbsolutes.length) reasons.push("absolute_added");
   return { risk: reasons.length > 0, reasons, inHedges, outHedges, addedAbsolutes };
 }
+
+// ── 云端门禁（0.4.1） ───────────────────────────────────────
+// 所有云端入口（fallback.mjs、cloud-fallback.example.mjs、未来的插件）都必须调用本函数，
+// 而不是各自判断。默认拒绝：没有显式 cloud_allowed=true 就不放行。
+export const CLASS_RANK = { public: 0, internal: 1, secret: 2 };
+
+export function assertCloudAllowed(task, approval, sha, policy) {
+  if (!task || task.cloud_allowed !== true) {
+    return { ok: false, code: "cloud_not_allowed", reason: "任务未声明 cloud_allowed=true" };
+  }
+  if (approval) {
+    const scope = approval.scope || "task";
+    if (scope === "task") {
+      if (approval.id !== task.id) {
+        return { ok: false, code: "approval_scope_mismatch", reason: "审批记录与任务 id 不符" };
+      }
+      if (!sha || !approval.sha1 || approval.sha1 !== sha) {
+        return { ok: false, code: "approval_scope_mismatch", reason: "审批绑定的输入哈希与当前内容不符" };
+      }
+    } else if (scope === "batch") {
+      if (!approval.batch || !task.batch || approval.batch !== task.batch) {
+        return { ok: false, code: "approval_scope_mismatch", reason: "批次审批与任务 batch 不符" };
+      }
+      if (approval.sha1 && sha && approval.sha1 !== sha) {
+        return { ok: false, code: "approval_scope_mismatch", reason: "批次审批绑定的哈希与当前输入不符" };
+      }
+    } else if (scope === "class") {
+      if (!approval.classification || approval.classification !== (task.classification || "secret")) {
+        return { ok: false, code: "approval_scope_mismatch", reason: "分类审批与任务分类不符" };
+      }
+    } else {
+      return { ok: false, code: "approval_scope_invalid", reason: "未知的审批 scope: " + scope };
+    }
+    if (approval.expires_at && Date.parse(approval.expires_at) < Date.now()) {
+      return { ok: false, code: "approval_expired", reason: "审批已过期" };
+    }
+    if ((task.classification || "secret") === "secret" && scope !== "task") {
+      return { ok: false, code: "secret_needs_approval", reason: "secret 只接受逐任务审批" };
+    }
+    return { ok: true, via: "approval", approval };
+  }
+  if ((task.classification || "secret") === "secret") {
+    return { ok: false, code: "secret_needs_approval", reason: "secret 任务需要逐条审批记录" };
+  }
+  if (policy) {
+    const cls = task.classification || "secret";
+    const classes = Array.isArray(policy.allowed_classes) ? policy.allowed_classes : [];
+    const prefixes = Array.isArray(policy.path_prefixes) ? policy.path_prefixes : [];
+    if (!classes.includes(cls)) {
+      return { ok: false, code: "policy_class_denied", reason: "策略不允许该分类: " + cls };
+    }
+    if (prefixes.length && !prefixes.some((p) => String(task.input || "").startsWith(p))) {
+      return { ok: false, code: "policy_path_denied", reason: "策略不允许该路径: " + (task.input || "") };
+    }
+    if (policy.expires_at && Date.parse(policy.expires_at) < Date.now()) {
+      return { ok: false, code: "policy_expired", reason: "策略已过期" };
+    }
+    return { ok: true, via: "policy", policy };
+  }
+  return { ok: false, code: "policy_not_covered", reason: "无逐条审批，也没有覆盖该任务的策略" };
+}
