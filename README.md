@@ -149,7 +149,7 @@ tasks.jsonl
 {"id":"ex-summary","kind":"summary","status":"ok","model":"gpt-oss-20b:4k","input_sha1":"…","output":{"summary":"…","points":["…"]},"meta":{"attempts":1,"time_ms":2912,"tok_per_s":46.1}}
 ```
 
-熔断打开时批次退出码 11（剩余任务标 `deferred`）；同目录已有实例运行时退出码 10（`run.lock`）。
+熔断打开时批次退出码 11（剩余任务标 `deferred`）；只有 `timeout` / `network` / `429` / `5xx` / `oom` 这类模型级失败计入熔断，`context_overflow`、`schema_invalid` 等任务级失败只记失败、不停批。同目录已有实例运行时退出码 10（`run.lock`）。
 
 失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`）以及 `needed` / `available`。
 

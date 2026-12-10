@@ -1,6 +1,6 @@
 {
   "name": "local-worker",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Run Ollama local models as batch workers: preflight, chunk, group, validate, resume, and hand long-tail failures to a cloud fallback.",
   "type": "module",
   "engines": {

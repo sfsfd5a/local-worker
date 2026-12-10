@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, resolveEgressLevel, validateOutput, withQualifierRule } from "./contracts.mjs";
-import { createBreaker } from "./circuit-breaker.mjs";
+import { createBreaker, isCountableFailure } from "./circuit-breaker.mjs";
 import { acquire } from "./lock.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
@@ -558,7 +558,7 @@ async function main() {
         console.log("[ok] " + task.id + " " + meta.time_ms + "ms " + (meta.tok_per_s || "?") + " tok/s" +
           (meta.load_ms > 500 ? " load=" + meta.load_ms + "ms" : "") + (meta.truncated ? " [TRUNCATED]" : ""));
       } catch (e) {
-        if (breaker) breaker.record(false, e.code);
+        if (breaker) breaker.record(false, { code: e.code, countable: isCountableFailure(e.code) });
         summary.error++; m.error++;
         m.total_ms += Date.now() - t0;
         await writeError(task, e, e.attempts || 1);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 — 熔断只数模型级失败
+
+- `createBreaker.record(ok, { code, countable })`：只有 `timeout` / `network` / `http_429` / `http_5xx` / `oom` 计入连续失败；第二个参数传字符串仍兼容。
+- 导出 `COUNTABLE_CODES` 与 `isCountableFailure(code)`；`context_overflow` / `schema_invalid` / `input_missing` / `model_missing` 等任务级失败只更新 `last_code`，不停批。
+- half_open 试探遇到任务级失败不重开，可继续试探。
+- 测试：熔断单元 10 条；集成测试拆成「timeout → exit 11、deferred 2」与「5 条超长 → exit 1、无 deferred」。
+
 ## 0.5.0 — 熔断、run.lock、egress 四档
 
 - 新增 `src/circuit-breaker.mjs`：`createBreaker({threshold=3,cooldownMs,now})`，`record` / `allow` / `state` / `reset`；连续 3 条失败打开，冷却后 half_open 放一条试探。
