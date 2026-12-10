@@ -31,6 +31,12 @@ export function stats(record, phrases = DEFAULT_PHRASES) {
   const sd = lens.length ? Math.sqrt(lens.reduce((a, b) => a + (b - mean) ** 2, 0) / lens.length) : 0;
   const lower = text.toLowerCase();
   const hits = phrases.filter((p) => lower.includes(p.toLowerCase()));
+  // 首段若没有句末标点且很短，视为标题，不计入段落节奏。
+  const rawParas = String(text).split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
+  const paras = rawParas.length > 1 && wordCount(rawParas[0]) < 15 && !/[.!?]/.test(rawParas[0])
+    ? rawParas.slice(1) : rawParas;
+  const paraLens = paras.map((x) => wordCount(x));
+  const count = (re) => (String(text).match(re) || []).length;
   const meta = record.meta || {};
   return {
     id: record.id,
@@ -43,6 +49,15 @@ export function stats(record, phrases = DEFAULT_PHRASES) {
     min_sentence: lens.length ? Math.min(...lens) : 0,
     max_sentence: lens.length ? Math.max(...lens) : 0,
     forbidden_hits: hits,
+    para_words: paraLens,
+    para_spread: paraLens.length ? Number((Math.max(...paraLens) / Math.max(1, Math.min(...paraLens))).toFixed(2)) : 0,
+    short_sentences: lens.filter((n) => n < 10).length,
+    long_sentences: lens.filter((n) => n > 30).length,
+    digits: count(/\d/g),
+    first_person: count(/\b(I|we|my|our|me)\b/g),
+    passive: count(/\b(is|are|was|were|be|been|being)\s+\w+(ed|en)\b/g),
+    parens: count(/\(/g),
+    semicolons: count(/;/g),
     time_ms: meta.time_ms ?? null,
     tok_per_s: meta.tok_per_s ?? null,
     load_ms: meta.load_ms ?? null,
@@ -72,10 +87,15 @@ async function main() {
   }
   if (!rows.length) { console.error("目录里没有结果 JSON: " + dir); process.exit(1); }
   if (asJson) { console.log(JSON.stringify(rows, null, 2)); return; }
-  console.log("id | words | sents | mean | sd | min–max | hits | ms | tok/s | load");
+  console.log("id | words | paras(max/min,×) | sents mean/sd | short/long | digits 1st passive | hits | ms tok/s");
   for (const r of rows) {
-    console.log([r.id, r.words, r.sentences, r.mean_sentence, r.sd_sentence, r.min_sentence + "–" + r.max_sentence,
-      r.forbidden_hits.join(",") || "-", r.time_ms, r.tok_per_s, r.load_ms].join(" | "));
+    console.log([r.id, r.words,
+      r.para_words.length + "(" + Math.max(0, ...r.para_words) + "/" + Math.min(...(r.para_words.length ? r.para_words : [0])) + "," + r.para_spread + "x)",
+      r.sentences + " " + r.mean_sentence + "/" + r.sd_sentence,
+      r.short_sentences + "/" + r.long_sentences,
+      r.digits + " " + r.first_person + " " + r.passive,
+      r.forbidden_hits.join(",") || "-",
+      r.time_ms + " " + r.tok_per_s].join(" | "));
   }
 }
 

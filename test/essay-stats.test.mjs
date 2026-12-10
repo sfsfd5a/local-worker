@@ -31,3 +31,22 @@ test("stats：空输出不抛错", () => {
   assert.equal(s.sentences, 0);
   assert.equal(s.mean_sentence, 0);
 });
+
+test("stats：标题段不计入段落节奏", () => {
+  const rec = { id: "t", status: "ok", output: { text: "My Title\n\nOne two three four five.\n\nSix seven eight nine ten eleven." }, meta: {} };
+  const s = stats(rec);
+  assert.equal(s.para_words.length, 2);
+  assert.equal(s.para_words[0], 5);
+  assert.equal(s.para_spread, 1.2);
+});
+
+test("stats：短句/长句、数字、第一人称、被动可计数", () => {
+  const longSentence = "word ".repeat(35).trim() + ".";
+  const rec = { id: "s", status: "ok", output: { text: "I saw it. " + longSentence + " The chip was implanted in 2024." }, meta: {} };
+  const s = stats(rec);
+  assert.equal(s.short_sentences, 2, "3 词与 5 词两句都算短句");
+  assert.equal(s.long_sentences, 1, "35 词算长句");
+  assert.equal(s.digits, 4);
+  assert.equal(s.first_person, 1);
+  assert.equal(s.passive, 1);
+});
