@@ -6,7 +6,7 @@
 
 **把 Ollama 本地模型当作批量工人，而不是 agent。**
 
-local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它只负责把一批机械任务跑完，不运行 agent 循环，也不维护对话历史。参考环境下，25 条回归最近一次 25/25、190 秒（同日多次 88–190 秒，合并重试会拉长）；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
+local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它只负责把一批机械任务跑完，不运行 agent 循环，也不维护对话历史。参考环境下，25 条回归 25/25，88–190 秒（最近一次 190 秒，0.3.1 时期；0.4.x 未重跑）；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
 
 适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位。
 
@@ -135,6 +135,7 @@ tasks.jsonl
 | `params` | 否 | `num_predict` / `temperature` / `seed` |
 | `think` | 否 | `false` / `"low"` / `"high"`；gpt-oss 建议 `"low"` |
 | `num_ctx` | 否 | 覆盖模型默认上下文窗口 |
+| `egress_level` | 否 | `L0`–`L3`，出境载荷档位；默认 `L0`，`secret` 只能是 `L0`（见 docs/roadmap/egress-levels.md） |
 
 示例：
 
@@ -147,6 +148,8 @@ tasks.jsonl
 ```json
 {"id":"ex-summary","kind":"summary","status":"ok","model":"gpt-oss-20b:4k","input_sha1":"…","output":{"summary":"…","points":["…"]},"meta":{"attempts":1,"time_ms":2912,"tok_per_s":46.1}}
 ```
+
+熔断打开时批次退出码 11（剩余任务标 `deferred`）；同目录已有实例运行时退出码 10（`run.lock`）。
 
 失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`）以及 `needed` / `available`。
 
@@ -266,7 +269,7 @@ cat out-semantic/semantic-report.md
 | 场景 | 结果 |
 |---|---|
 | 200 条混合压力集 | 200/200，541 秒，71.2 tok/s，模型切换 1 次，0 条补位 |
-| 25 条长度/限定词回归 | 25/25，190 秒，69.9 tok/s，0 条补位；`qualifier_risk` 5/25（本次实跑） |
+| 25 条长度/限定词回归 | 25/25，88–190 秒（最近一次 190 秒，0.3.1 时期；0.4.x 未重跑），69.9 tok/s，0 条补位；`qualifier_risk` 5/25 |
 | 12 条语义抽检 | 12/12 完成；11/12 通过复合判定（本次覆盖 97%；另有 1 条覆盖率 83%、限定词齐全而通过） |
 | 3 条示例任务 | 3/3，约 14–31 秒（取决于是否冷启动） |
 

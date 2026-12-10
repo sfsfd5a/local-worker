@@ -10,6 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, validateOutput } from "./contracts.mjs";
 import { splitText } from "./chunk.mjs";
+import { acquire } from "./lock.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 const args = parse(process.argv.slice(2));
@@ -20,6 +21,7 @@ const WORK = path.join(ROOT, "work");
 const CHUNK_OUT = path.join(OUT, "chunks");
 const MERGE_OUT = path.join(OUT, "merge");
 const OUT_REL = path.relative(ROOT, OUT).split(path.sep).join("/");
+let heldLock = null;
 
 function parse(argv) {
   const o = { root: ".", tasks: "tasks-batch.jsonl", out: "out-batch" };
@@ -96,6 +98,22 @@ async function main() {
   await fs.mkdir(OUT, { recursive: true });
   await fs.mkdir(CHUNK_OUT, { recursive: true });
   await fs.mkdir(MERGE_OUT, { recursive: true });
+  // 同目录只允许一个 orchestrator：worker 各阶段复用同一把锁，靠 LW_LOCK_HELD 跳过。
+  try {
+    if (!heldLock) {
+      heldLock = await acquire(OUT);
+      const lock = heldLock;
+      process.on("exit", () => { try { lock.releaseSync(); } catch { /* 已释放 */ } });
+    }
+  } catch (e) {
+    if (e.code === "lock_held") {
+      console.error("[lock] " + OUT + " 正被 pid " + (e.holder && e.holder.pid) + " 使用，退出 10");
+      process.exitCode = 10;
+      return;
+    }
+    throw e;
+  }
+  process.env.LW_LOCK_HELD = "1";
 
   const all = [];
   for (const line of (await fs.readFile(TASKS, "utf8")).split(/\r?\n/)) {
@@ -316,11 +334,17 @@ async function main() {
       tok_per_s: (r.rec.meta && r.rec.meta.tok_per_s) || null,
       classification: r.task.classification || "secret",
       provenance: r.rec.provenance || "local",
+      egress_level: (r.rec.meta && r.rec.meta.egress_level) || null,
       qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null })),
   });
   console.log(report.split("\n").slice(0, 26).join("\n"));
   // 最终退出码以落盘后的 rows 为准，不能用中间 worker 的 exitCode。
-  if (batchExitCode(stats)) process.exitCode = 1;
+  // 熔断优先：任一阶段 open 即 exit 11，避免把 "停手" 报成普通失败。
+  const mergeSummary = await readJson(path.join(MERGE_OUT, "run-summary.json"), null);
+  const breakerOpened = [chunkSummary, normalSummary, mergeSummary].some((s) => s && s.breaker && s.breaker.open);
+  if (heldLock) { await heldLock.release(); heldLock = null; }
+  if (breakerOpened) process.exitCode = 11;
+  else if (batchExitCode(stats)) process.exitCode = 1;
 }
 
 function batchExitCode(stats) {

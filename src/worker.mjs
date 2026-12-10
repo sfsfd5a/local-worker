@@ -9,7 +9,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, validateOutput, withQualifierRule } from "./contracts.mjs";
+import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, resolveEgressLevel, validateOutput, withQualifierRule } from "./contracts.mjs";
+import { createBreaker } from "./circuit-breaker.mjs";
+import { acquire } from "./lock.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 
@@ -32,6 +34,9 @@ function parseArgs(argv) {
     else if (a === "--trust-provenance") out.trustCloud = argv[++i] === "cloud";
     else if (a === "--ids") out.ids = String(argv[++i]).split(",").filter(Boolean);
     else if (a === "--no-clean-switch") out.noCleanSwitch = true;
+    else if (a === "--breaker-threshold") out.breakerThreshold = Number(argv[++i]);
+    else if (a === "--no-breaker") out.noBreaker = true;
+    else if (a === "--egress-level") out.egressLevel = argv[++i];
   }
   return out;
 }
@@ -40,6 +45,8 @@ const args = parseArgs(process.argv.slice(2));
 const ROOT = path.resolve(args.root);
 const TASKS_FILE = path.resolve(ROOT, args.tasks);
 const OUT_DIR = path.resolve(ROOT, args.out);
+// 同进程内多次 main()（orchestrator 分阶段、测试）复用同一把锁，不重复抢占。
+let heldLock = null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -391,6 +398,20 @@ async function reconcileFallback() {
 
 async function main() {
   await fs.mkdir(OUT_DIR, { recursive: true });
+  if (process.env.LW_LOCK_HELD !== "1" && !heldLock) {
+    try {
+      const lock = await acquire(OUT_DIR);
+      heldLock = lock;
+      process.on("exit", () => { try { lock.releaseSync(); } catch { /* 已释放 */ } });
+    } catch (e) {
+      if (e.code === "lock_held") {
+        console.error("[lock] " + OUT_DIR + " 正被 pid " + (e.holder && e.holder.pid) + " 使用，退出 10");
+        process.exitCode = 10;
+        return;
+      }
+      throw e;
+    }
+  }
   await reconcileFallback();
   const raw = await fs.readFile(TASKS_FILE, "utf8");
   const tasks = [];
@@ -426,8 +447,9 @@ async function main() {
   });
 
   const startedAt = new Date();
-  const summary = { started: startedAt.toISOString(), ok: 0, error: 0, skipped: 0, tasks: selected.length, models: {}, bad_lines: badLines };
+  const summary = { started: startedAt.toISOString(), ok: 0, error: 0, skipped: 0, deferred: 0, tasks: selected.length, models: {}, bad_lines: badLines };
   const switchLog = [];
+  const breakers = [];
   let currentModel = null;
 
   for (const key of order) {
@@ -488,6 +510,7 @@ async function main() {
       switchLog.push(key); currentModel = key;
     }
     console.log("\n[model] " + key + " (" + group.length + " 条)");
+    const breaker = args.noBreaker ? null : createBreaker({ threshold: args.breakerThreshold || 3 });
 
     for (const task of group) {
       const p = path.join(OUT_DIR, task.id + ".json");
@@ -506,6 +529,14 @@ async function main() {
           summary.skipped++; m.skipped++; m.tasks++; continue;
         }
       }
+      if (breaker && !breaker.allow()) {
+        const snap = breaker.state();
+        const rest = group.slice(group.indexOf(task));
+        for (const t of rest) { await writeDeferred(t, snap); summary.deferred++; m.tasks++; }
+        breakers.push(Object.assign({ model: key }, snap));
+        console.log("[breaker] " + key + " 连续失败 " + snap.consecutive + " 条，剩余 " + rest.length + " 条标 deferred");
+        break;
+      }
       if (args.dry) {
         const info = await modelInfo(task.model).catch(() => null);
         try { if (info) precheck(task, inputText, info); console.log("[dry ok] " + task.id); }
@@ -519,6 +550,7 @@ async function main() {
         const r = await runChatTask(task);
         const meta = Object.assign({}, r.meta, { time_ms: Date.now() - t0 });
         await writeResult(task, r.output, meta, null);
+        if (breaker) breaker.record(true);
         summary.ok++; m.ok++;
         m.load_ms += meta.load_ms || 0;
         m.total_ms += meta.time_ms;
@@ -526,6 +558,7 @@ async function main() {
         console.log("[ok] " + task.id + " " + meta.time_ms + "ms " + (meta.tok_per_s || "?") + " tok/s" +
           (meta.load_ms > 500 ? " load=" + meta.load_ms + "ms" : "") + (meta.truncated ? " [TRUNCATED]" : ""));
       } catch (e) {
+        if (breaker) breaker.record(false, e.code);
         summary.error++; m.error++;
         m.total_ms += Date.now() - t0;
         await writeError(task, e, e.attempts || 1);
@@ -534,6 +567,7 @@ async function main() {
     }
   }
 
+  if (breakers.length) summary.breaker = { open: true, threshold: args.breakerThreshold || 3, models: breakers, deferred: summary.deferred };
   summary.finished = new Date().toISOString();
   summary.elapsed_ms = Date.now() - startedAt.getTime();
   summary.switch_count = Math.max(0, switchLog.length - 1);
@@ -548,7 +582,9 @@ async function main() {
       " avg=" + (v.ok ? Math.round(v.total_ms / v.ok) + "ms" : "-") +
       " load=" + v.load_ms + "ms");
   }
-  if (summary.error > 0) process.exitCode = 1;
+  if (heldLock) { await heldLock.release(); heldLock = null; }
+  if (summary.breaker) process.exitCode = 11;
+  else if (summary.error > 0) process.exitCode = 1;
 }
 
 async function exists(p) {
@@ -567,11 +603,24 @@ async function readJson(p) {
 }
 
 async function writeResult(task, output, meta, err) {
+  const level = resolveEgressLevel(task, args.egressLevel);
+  const finalMeta = Object.assign({}, meta, { egress_level: level.level });
+  if (level.downgraded) finalMeta.egress_downgraded = level.reason;
   const res = { id: task.id, kind: task.kind, status: "ok", model: task.model,
     input_sha1: task.__sha || null,
     provenance: "local",
     classification: task.classification || "secret",
-    output, meta };
+    output, meta: finalMeta };
+  await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
+}
+
+async function writeDeferred(task, snap) {
+  const res = { id: task.id, kind: task.kind, status: "deferred", model: task.model,
+    input_sha1: task.__sha || null,
+    provenance: "local",
+    classification: task.classification || "secret",
+    error: { code: "breaker_open", message: "熔断打开，该任务未执行", consecutive: snap.consecutive, opened_at: snap.opened_at, last_code: snap.last_code },
+    meta: { deferred: true, breaker_trips: snap.trips } };
   await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
 }
 

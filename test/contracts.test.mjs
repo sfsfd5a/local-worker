@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertCloudAllowed, charCount, outputLimitFor, qualifierRisk, validateOutput, withQualifierRule } from "../src/contracts.mjs";
+import { assertCloudAllowed, charCount, outputLimitFor, qualifierRisk, resolveEgressLevel, validateOutput, withQualifierRule } from "../src/contracts.mjs";
 
 test("charCount 按码点而不是 UTF-16 单元计数", () => {
   assert.equal(charCount("中文"), 2);
@@ -170,4 +170,22 @@ test("云端门禁：过期审批拒绝，合法审批放行", () => {
   assert.equal(assertCloudAllowed(task, expired, "h").code, "approval_expired");
   const ok = { id: "t1", sha1: "h", expires_at: new Date(Date.now() + 60000).toISOString() };
   assert.equal(assertCloudAllowed(task, ok, "h").ok, true);
+});
+
+test("egress 默认 L0；任务级优先于 CLI", () => {
+  assert.equal(resolveEgressLevel({}).level, "L0");
+  assert.equal(resolveEgressLevel({ classification: "internal" }, "L3").level, "L3");
+  assert.equal(resolveEgressLevel({ classification: "internal", egress_level: "L2" }, "L3").level, "L2");
+});
+
+test("secret 只能 L0，并记降级", () => {
+  const r = resolveEgressLevel({ classification: "secret", egress_level: "L2" });
+  assert.equal(r.level, "L0");
+  assert.equal(r.downgraded, true);
+  assert.equal(r.reason, "secret_only_l0");
+  assert.equal(resolveEgressLevel({ classification: "internal" }, "L2").downgraded, false);
+});
+
+test("未知档位抛错", () => {
+  assert.throws(() => resolveEgressLevel({ egress_level: "L9" }), TypeError);
 });

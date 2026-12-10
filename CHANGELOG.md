@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 — 熔断、run.lock、egress 四档
+
+- 新增 `src/circuit-breaker.mjs`：`createBreaker({threshold=3,cooldownMs,now})`，`record` / `allow` / `state` / `reset`；连续 3 条失败打开，冷却后 half_open 放一条试探。
+- `worker.mjs` 接入熔断：按模型分组计数，打开后该模型剩余任务标 `status:"deferred"`（`error.code:"breaker_open"`），`run-summary.json` 增 `breaker`，退出码 11；`--breaker-threshold N`、`--no-breaker` 可调。
+- 新增 `src/lock.mjs`：`acquire(dir,{ttlMs})`，`wx` 创建 + 心跳 `ttl/3` + 过期抢占（读—校验—rename）；worker 与 orchestrator 启动即持锁，同目录第二实例退出码 10。
+- 任务契约新增 `egress_level`（`L0`–`L3`，默认 `L0`）；`resolveEgressLevel(task,cli)` 纯函数，`secret` 强制 L0 并记 `egress_downgraded`。
+- `out/<id>.json` 的 `meta` 增 `egress_level`；`fallback.mjs --import` 支持 `--egress-level`，按档位写 `supersedes`（L0/L1）或 `local_draft_sha1`（L2/L3）。
+- `report.json` 的 rows 增 `egress_level`。
+- 新增测试 `test/circuit-breaker.test.mjs`（6 条）与 `test/lock.test.mjs`（4 条）。
+- 文档：`docs/roadmap/accountability.md`、`supervisor-v1.md`、`egress-levels.md`；三处基准口径统一。
+
 ## 0.4.4 — secret 展示绑定任务
 
 - `--allow-secret-show` 改为值绑定：必须是 `--allow-secret-show=<任务 id>`，值不符直接拒绝；仍要求 `--actor`。

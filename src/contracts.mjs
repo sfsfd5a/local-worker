@@ -182,6 +182,20 @@ export function qualifierRisk(input, output) {
   return { risk: reasons.length > 0, reasons, inHedges, outHedges, addedAbsolutes };
 }
 
+// ── egress 四档（0.5.0） ──────────────────────────────────
+// 默认 L0；任务级 egress_level 优先于 CLI；secret 只能 L0。
+export const EGRESS_LEVELS = ["L0", "L1", "L2", "L3"];
+
+export function resolveEgressLevel(task, cliLevel) {
+  const requested = String((task && task.egress_level) || cliLevel || "L0").toUpperCase();
+  if (!EGRESS_LEVELS.includes(requested)) throw new TypeError("未知 egress_level: " + requested);
+  const cls = (task && task.classification) || "secret";
+  if (cls === "secret" && requested !== "L0") {
+    return { level: "L0", downgraded: true, reason: "secret_only_l0", requested };
+  }
+  return { level: requested, downgraded: false, requested };
+}
+
 // ── 云端门禁（0.4.1） ───────────────────────────────────────
 // 所有云端入口（fallback.mjs、cloud-fallback.example.mjs、未来的插件）都必须调用本函数，
 // 而不是各自判断。默认拒绝：没有显式 cloud_allowed=true 就不放行。

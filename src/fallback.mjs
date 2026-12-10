@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
-import { validateOutput, requiredFieldsFor, withQualifierRule, outputLimitFor, assertCloudAllowed } from "./contracts.mjs";
+import { validateOutput, requiredFieldsFor, withQualifierRule, outputLimitFor, assertCloudAllowed, resolveEgressLevel } from "./contracts.mjs";
 import { appendAudit, signApproval, verifyApproval } from "./audit.mjs";
 
 function parse(argv) {
@@ -28,6 +28,7 @@ function parse(argv) {
     else if (a === "--batch") o.batch = argv[++i];
     else if (a === "--actor") o.actor = argv[++i];
     else if (a === "--allow-policy") o.allowPolicy = true;
+    else if (a === "--egress-level") o.egressLevel = argv[++i];
     else if (a === "-h" || a === "--help") o.help = true;
   }
   return o;
@@ -226,13 +227,23 @@ async function main() {
     return;
   }
 
+  const level = resolveEgressLevel(task, args.egressLevel);
+  const outFile = path.join(OUT, task.id + ".json");
+  const prevRaw = await fs.readFile(outFile, "utf8").catch(() => null);
+  const meta = { imported: true, imported_at: new Date().toISOString(), approval: approval ? approval.approved_at : null, egress_level: level.level };
+  if (level.downgraded) meta.egress_downgraded = level.reason;
+  if (prevRaw) {
+    const prevSha = crypto.createHash("sha1").update(prevRaw).digest("hex");
+    if (level.level === "L2" || level.level === "L3") meta.local_draft_sha1 = prevSha;
+    else meta.supersedes = prevSha;
+  }
   const rec = {
     id: task.id, kind: task.kind, status: "ok", model: task.model,
     input_sha1: sha,
     provenance: "cloud",
     classification: cls,
     output,
-    meta: { imported: true, imported_at: new Date().toISOString(), approval: approval ? approval.approved_at : null },
+    meta,
   };
   const p = path.join(OUT, task.id + ".json");
   const tmp = p + ".tmp-" + process.pid;
