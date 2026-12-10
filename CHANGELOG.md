@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4 — essay-stats 字数区间
+
+- `essay-stats` 支持 `--expect-topic`（T1–T5 内置区间，来源 `benchmarks/essay/PLAN-5topics.md` §2）与 `--expect-words 500-600`；`--tolerance` 默认 `0.05`。
+- 输出新增 `expect_min` / `expect_max` / `words_bounds` / `words_ok`；未给区间时 `words_ok` 为 `null`，不判。
+- 新增 4 条测试（`parseRange`、`bounds`、`TOPIC_WORDS`、区间内外判定）；总计 90 条。
+
 ## 0.5.3 — deferred 与失败分账、stage 语义
 
 - `report.json` 的 `stats` 拆出 `deferred`：熔断未执行不再计入 `stats.error`；`report.md` 总览增「未执行（熔断）」行。退出码里 11 优先于 1，README 退出码表写明。
