@@ -191,7 +191,7 @@ node src/fallback.mjs --list-pending --tasks tasks-batch.jsonl --out out-batch
 node src/fallback.mjs --revoke bs-004
 ```
 
-审批写 `approvals/<id>.json`（id / sha1 / classification / 过期时间），审计写 `approvals/audit.jsonl`。输入内容一变，审批自动失效。`--show` 对 `secret` 默认只打印 id、哈希和分类，必须加 `--allow-secret-show` 才显示正文，并记一条审计。
+审批写 `approvals/<id>.json`（id / sha1 / classification / 过期时间），审计写 `approvals/audit.jsonl`。输入内容一变，审批自动失效。`--show` 对 `secret` 默认只打印 id、哈希和分类；必须加 `--allow-secret-show=<该任务 id>`（值必须相等）且显式给 `--actor`，才显示正文；未带 flag、值不符、缺 actor 都记 `show_blocked` 审计。
 
 非 `secret` 任务可以用策略批量预授权，避免逐条签。`approvals/policy.json`：
 

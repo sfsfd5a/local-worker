@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4 — secret 展示绑定任务
+
+- `--allow-secret-show` 改为值绑定：必须是 `--allow-secret-show=<任务 id>`，值不符直接拒绝；仍要求 `--actor`。
+- 值不符与未带 flag 都记 `show_blocked` 审计，含 `reason` 与截断后的 `provided`。
+
 ## 0.4.3 — 补位清单记录真实载荷
 
 - `fallback.jsonl` 增加 `stage`（`task` / `merge`）、`bytes`（实际载荷字节数）。

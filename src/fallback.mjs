@@ -21,7 +21,8 @@ function parse(argv) {
     else if (a === "--revoke") o.revoke = argv[++i];
     else if (a === "--list-pending") o.listPending = true;
     else if (a === "--ttl-hours") o.ttlHours = Number(argv[++i]);
-    else if (a === "--allow-secret-show") o.allowSecretShow = true;
+    else if (a.startsWith("--allow-secret-show=")) o.allowSecretShow = a.slice("--allow-secret-show=".length);
+    else if (a === "--allow-secret-show") o.allowSecretShow = argv[++i];
     else if (a === "--policy") o.policy = argv[++i];
     else if (a === "--scope") o.scope = argv[++i];
     else if (a === "--batch") o.batch = argv[++i];
@@ -39,7 +40,7 @@ function usage() {
   console.log("  node src/fallback.mjs --list-pending [--tasks ... --out ...]");
   console.log("  node src/fallback.mjs --approve <id> [--ttl-hours 24]");
   console.log("  node src/fallback.mjs --revoke <id>");
-  console.log("  node src/fallback.mjs --show <id> [--allow-secret-show]");
+  console.log("  node src/fallback.mjs --show <id> [--allow-secret-show=<id> --actor <名字>]");
   console.log("  node src/fallback.mjs --import <id> <结果文件>");
   console.log("审批记录写到 approvals/<id>.json（绑定 input_sha1 与过期时间）；审计写到 approvals/audit.jsonl。");
 }
@@ -158,17 +159,25 @@ async function main() {
   }
 
   if (args.show) {
-    if (args.allowSecretShow && !args.actor) {
-      console.error("[denied] --allow-secret-show 需要显式 --actor <名字>，避免脚本无脑开启");
-      process.exitCode = 2;
-      return;
-    }
-    if (cls === "secret" && !args.allowSecretShow) {
-      await audit(APPROVALS, { at: new Date().toISOString(), action: "show_blocked", id: task.id, sha1: sha, classification: cls });
-      console.error("[denied] secret_needs_approval: secret 任务的 prompt 需显式 --allow-secret-show");
-      console.error("id=" + task.id + " sha1=" + sha + " classification=secret");
-      process.exitCode = 2;
-      return;
+    if (cls === "secret") {
+      if (!args.allowSecretShow) {
+        await audit(APPROVALS, { at: new Date().toISOString(), action: "show_blocked", id: task.id, sha1: sha, classification: cls, reason: "no_flag" });
+        console.error("[denied] secret_needs_approval: 需要 --allow-secret-show=" + task.id);
+        console.error("id=" + task.id + " sha1=" + sha + " classification=secret");
+        process.exitCode = 2;
+        return;
+      }
+      if (args.allowSecretShow !== task.id) {
+        await audit(APPROVALS, { at: new Date().toISOString(), action: "show_blocked", id: task.id, sha1: sha, classification: cls, reason: "value_mismatch", provided: String(args.allowSecretShow).slice(0, 64) });
+        console.error("[denied] --allow-secret-show 的值必须等于任务 id（" + task.id + "）");
+        process.exitCode = 2;
+        return;
+      }
+      if (!args.actor) {
+        console.error("[denied] --allow-secret-show 需要显式 --actor <名字>");
+        process.exitCode = 2;
+        return;
+      }
     }
     const system = withQualifierRule(task, task.system || "");
     console.log("=== 任务 " + task.id + " / " + task.kind + " / " + task.model + " / 分类 " + cls + " / cloud_allowed=" + (task.cloud_allowed === true) + " ===");
