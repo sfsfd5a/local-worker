@@ -22,7 +22,7 @@
     "semantic": "node src/orchestrator.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic && node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic",
     "eval": "node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic",
     "check": "node --check src/contracts.mjs && node --check src/chunk.mjs && node --check src/worker.mjs && node --check src/orchestrator.mjs && node --check src/calibrate.mjs && node --check src/eval.mjs && node --check src/setup-batch.mjs && node --check src/circuit-breaker.mjs && node --check src/lock.mjs",
-    "test": "node test/contracts.test.mjs && node test/circuit-breaker.test.mjs && node test/lock.test.mjs && node test/breaker-worker.test.mjs && node test/lock-cli.test.mjs && node test/chunk.test.mjs && node test/calibrate.test.mjs && node test/eval.test.mjs && node test/mock-ollama.test.mjs && node test/orchestrator.test.mjs && node test/embed.test.mjs"
+    "test": "node test/contracts.test.mjs && node test/circuit-breaker.test.mjs && node test/lock.test.mjs && node test/breaker-worker.test.mjs && node test/lock-cli.test.mjs && node test/essay-stats.test.mjs && node test/chunk.test.mjs && node test/calibrate.test.mjs && node test/eval.test.mjs && node test/mock-ollama.test.mjs && node test/orchestrator.test.mjs && node test/embed.test.mjs"
   },
   "license": "MIT"
 }

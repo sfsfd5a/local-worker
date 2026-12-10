@@ -21,11 +21,13 @@ jobs:
       - run: node --check src/circuit-breaker.mjs
       - run: node --check src/lock.mjs
       - run: node --check scripts/cloud-fallback.example.mjs
+      - run: node --check scripts/essay-stats.mjs
       - run: node test/contracts.test.mjs
       - run: node test/circuit-breaker.test.mjs
       - run: node test/lock.test.mjs
       - run: node test/breaker-worker.test.mjs
       - run: node test/lock-cli.test.mjs
+      - run: node test/essay-stats.test.mjs
       - run: node test/chunk.test.mjs
       - run: node test/calibrate.test.mjs
       - run: node test/eval.test.mjs
