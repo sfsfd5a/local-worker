@@ -4,6 +4,18 @@
 > 方法：逐行读 `src/` 9 个模块、`docs/` 3 篇、README 与 CHANGELOG；"未实现"类结论来自对全树（src/test/docs/scripts/benchmarks）的 grep，不来自运行——本轮未执行任何命令（原因见 §4）。
 > 用途：1.0 冻结前的证据底稿。每条结论都能定位到文件与行号，行号对应 0.4.4。
 
+## 0. 0.5.0 进展（2026-12-10）
+
+§1 的表保留为 0.4.4 的取证记录；三项 P0 已在 0.5.0 落地：
+
+| 缺口 | 0.4.4 | 0.5.0 |
+|---|---|---|
+| 熔断 | 无 | `src/circuit-breaker.mjs`；worker 按模型计数，打开后剩余任务 `deferred` + 退出 11；6 条单元测试 + 1 条 mock 集成测试 |
+| run.lock | 无 | `src/lock.mjs`；worker 与 orchestrator 启动即持锁；4 条单元测试 + 1 条进程级测试（第二个实例 exit 10） |
+| egress 四档 | 无 | `resolveEgressLevel`、`meta.egress_level`、`fallback --egress-level`、`report.json` rows；契约见 `egress-levels.md` |
+
+仍未实现：`min_quality` / 难度层、token 账本、supervisor 本体。
+
 ## 1. 对账结果
 
 比给定口径多 1 条：第 9 条是文档口径问题，不是代码缺口，单列。
@@ -22,19 +34,17 @@
 
 ## 2. 基准口径
 
-三处文档统一改这一句：
-
-> 25 条长度/限定词回归：**88–190 秒，最近一次 190 秒（0.3.1 时期）；0.4.x 未重跑**。
+2026-12-10 在 0.5.0 上重跑 25 条：**25/25、110 秒、107.2 tok/s、`qualifier_risk` 3/25、补位 0 条**。三处文档已改为这一组数字，历史 88–190 秒保留为波动范围。
 
 | 位置 | 现写 |
 |---|---|
-| README.md:9 | 190 秒（与 200 条 541 秒并列） |
-| docs/benchmarks.md:134 | 12-08 复跑 126 秒、108.9 tok/s |
-| benchmarks/25-task/README.md:24-29 | 88 秒、89.8 tok/s，另注 126 秒 |
+| README.md:9 | 25/25、110 秒（0.5.0 实跑；历史 88–190 秒） |
+| docs/benchmarks.md:123-136 | 110 秒、107.2 tok/s、`qualifier_risk` 3/25；126 秒（12-08）与 190 秒（0.3.1）作历史 |
+| benchmarks/25-task/README.md:21-29 | 110 秒、107.2 tok/s、`qualifier_risk` 3/25 |
 
-- 200 条压力集：200/200、541 秒、71.2 tok/s，对应 0.2.0 的输入模板，**不可与 25 条横比**，0.4.x 未重跑。
-- 12-08 那次 126 秒未标版本号，在"0.4.x 未重跑"口径下不计入；若日后确认它跑在 0.4.x 上，再改这一句。
-- 仓库当前没有 out-regression/ 或 out-batch/ 结果目录，0.4.x 没有落盘证据。
+- 200 条压力集：200/200、541 秒、71.2 tok/s，对应 0.2.0 的输入模板，**不可与 25 条横比**，0.4.x/0.5.0 均未重跑。
+- 12-08 的 126 秒未标版本号，只作历史参考，不再作为口径。
+- 结果落盘在 `out-regression/`（gitignored）；`report.json` 的 25 行 `egress_level` 全为 L0。
 
 ## 3. 缺口优先级
 

@@ -8,7 +8,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, validateOutput } from "./contracts.mjs";
+import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, resolveEgressLevel, validateOutput } from "./contracts.mjs";
 import { splitText } from "./chunk.mjs";
 import { acquire } from "./lock.mjs";
 
@@ -253,7 +253,8 @@ async function main() {
         rec = (mr && mr.status === "ok")
           ? { id: task.id, status: "ok", model: task.model, output: mr.output,
               meta: Object.assign({ chunked: true, merged: true },
-                mr.meta && mr.meta.qualifier_risk ? { qualifier_risk: mr.meta.qualifier_risk } : {}) }
+                mr.meta && mr.meta.qualifier_risk ? { qualifier_risk: mr.meta.qualifier_risk } : {},
+                mr.meta && mr.meta.egress_level ? { egress_level: mr.meta.egress_level } : {}) }
           : { id: task.id, status: "error", error: (mr && mr.error) || { code: "merge_missing" }, meta: { chunked: true } };
       }
       if (rec) await writeJson(path.join(OUT, task.id + ".json"), rec);
@@ -334,7 +335,7 @@ async function main() {
       tok_per_s: (r.rec.meta && r.rec.meta.tok_per_s) || null,
       classification: r.task.classification || "secret",
       provenance: r.rec.provenance || "local",
-      egress_level: (r.rec.meta && r.rec.meta.egress_level) || null,
+      egress_level: (r.rec.meta && r.rec.meta.egress_level) || resolveEgressLevel(r.task).level,
       qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null })),
   });
   console.log(report.split("\n").slice(0, 26).join("\n"));
