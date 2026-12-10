@@ -475,14 +475,24 @@ async function main() {
       }
       if (!todo.length) continue;
       if (args.dry) { console.log("[dry] embed batch: " + todo.length); continue; }
+      const eb = args.noBreaker ? null : createBreaker({ threshold: args.breakerThreshold || 3, stateDir: STATE_DIR, model: key });
+      if (eb && !eb.allow()) {
+        const snap = eb.state();
+        for (const t of todo) { await writeDeferred(t, snap); summary.deferred++; summary.models[key] = summary.models[key] || { tasks: 0, ok: 0, error: 0, skipped: 0, load_ms: 0, total_ms: 0, eval_tokens: 0 }; summary.models[key].tasks++; }
+        breakers.push(Object.assign({ model: key }, snap));
+        console.log("[breaker] " + key + " 已打开，" + todo.length + " 条标 deferred");
+        continue;
+      }
       console.log("[embed] " + todo.length + " 条 -> " + todo[0].model);
       try {
         const rs = await runEmbeds(todo);
         for (const r of rs) {
+            if (eb) eb.record(true);
           const err = await writeResult(r.task, r.output, r.meta, null);
           if (err) summary.error++; else summary.ok++;
         }
       } catch (e) {
+        if (eb) eb.record(false, { code: e.code, countable: isCountableFailure(e.code) });
         console.log("[embed][失败] " + e.message);
         for (const t of todo) { await writeError(t, e, 1); summary.error++; }
       }

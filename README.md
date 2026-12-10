@@ -159,7 +159,7 @@ tasks.jsonl
 | 1 | 有失败任务（含 `deferred` 之外的非 ok 结果） | 已实现 |
 | 2 | 参数错误或门禁拒绝（`fallback --show/--import`） | 已实现 |
 | 10 | `run.lock` 冲突，同目录已有实例 | 0.5.0 起 |
-| 11 | 熔断打开（剩余任务 `deferred`） | 0.5.0 起 |
+| 11 | 熔断打开（剩余任务 `deferred`），**优先于 1** | 0.5.0 起 |
 | 12 | `schema_version` 不匹配 / 磁盘满 | 未实现（B 侧） |
 
 失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`）以及 `needed` / `available`。
@@ -302,6 +302,7 @@ cat out-semantic/semantic-report.md
 - **`fallback.mjs` 与 worker 的 prompt 组装是两份代码**。都调用 `withQualifierRule`，但拼装逻辑重复；worker 改提示词后需要同步，否则 `--show` 给出的 prompt 会漂。
 - **切块仍会丢跨块上下文**。句子边界和码点安全解决的是“不切断”，不是“合并后语义完整”；长文摘要的跨块指代和全局结构仍可能丢失。
 - **`run.lock` 是单机 TTL 锁，无 fencing**。进程被 kill -9 后，锁最多 10 分钟（默认 TTL）后才能被抢占；多机共享 NAS 场景需要租约 + fencing，见 `docs/roadmap/supervisor-v1.md`。
+- **熔断连续计数按阶段重置**：跨阶段只共享 `open`/`half_open` 状态，chunk 阶段 2 条失败 + merge 阶段 1 条失败不会合计成 3 条，需窗口失败率兜底（1.x）。
 - **熔断只覆盖 `timeout` / 网络 / 5xx / OOM 与 `breaker_open` 状态**。模型级 schema 失败（每条都返回非法 JSON）不会触发熔断，需要窗口失败率兜底（同一 `model|kind` 最近 10 条失败率 > 50%），列入 1.x，见 `docs/roadmap/accountability.md`。
 - **没有实现 Web UI 或数据库**。所有状态都在 JSON 文件和输入哈希里。
 

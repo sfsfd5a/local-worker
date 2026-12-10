@@ -102,6 +102,10 @@ worker 与 orchestrator 在同一进程内协作，不需要子进程权限。�
 
 `reason` 枚举：`context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`、`model_missing`、`breaker_open` 等。熔断条目的 `stage` 为 `"none"`、`bytes` 为 0、`executed` 为 `false`：它表示**未执行**，不是失败，补位端不应读取正文或尝试补位，应跳过或转 `dead_letter` 标 `not_executed`。
 
+`stage` 取值 `task | merge | none`：`none` 只用于 `deferred` 条目，且必与 `executed:false` 成对出现。B 侧判断顺序是**先看 `executed`、再看 `stage`**；`executed` 缺省时按旧条目处理（视为已执行）。
+
+熔断恢复时 worker 的行为：hydrate 读到 `open` 且冷却未过，该模型的全部任务直接写 `status:"deferred"`（`error.code:"breaker_open"`），**不发起任何模型调用**，批结束时 exit 11；chunk / merge / normal / embed 四个阶段一致。
+
 补位端先确认授权：任务行里 `"cloud_allowed": true`；`secret` 任务还要一条审批：
 
 ```bash

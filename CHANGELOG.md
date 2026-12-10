@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.3 — deferred 与失败分账、stage 语义
+
+- `report.json` 的 `stats` 拆出 `deferred`：熔断未执行不再计入 `stats.error`；`report.md` 总览增「未执行（熔断）」行。退出码里 11 优先于 1，README 退出码表写明。
+- embedding 组也接熔断：状态 open 时整批标 `deferred`、不发起 `/api/embed`。
+- 文档：`stage` 取值 `task|merge|none` 与判断顺序写进 workflow.md；hydrate 读到 open 时的行为（全 deferred、零调用、exit 11）写明；README 增加「连续计数按阶段重置」限制。
+- B 侧 v0.5 契约：§1 的 `max_bytes_per_task` 改为 262144；§2 澄清 fallback 的 reason（A 错误码）与 dead_letter 的 reason（B 枚举）是两套。
+
 ## 0.5.2 — 熔断持久化与 deferred 语义
 
 - `createBreaker({ stateDir, model })`：状态落到 `stateDir/breaker-<model>.json`，启动时读回（B v0.5 §8.2）；`state === open` 且冷却已过则启动即 `half_open`，只放一条试探。

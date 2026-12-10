@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { batchExitCode, verify } from "../src/orchestrator.mjs";
+import { batchExitCode, summarize, verify } from "../src/orchestrator.mjs";
 
 test("批次退出码以最终 fallback 行数为准", () => {
   assert.equal(batchExitCode({ error: 0 }), 0);
@@ -228,4 +228,18 @@ test("长 rewrite 切块后用模型合并，不直接拼接超限", async () =>
     await new Promise((r) => server.close(r));
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("deferred 不计入 stats.error，单独计数", () => {
+  const rows = [
+    { task: { kind: "rewrite" }, rec: { status: "ok", meta: { eval_tokens: 10, eval_ms: 100 } } },
+    { task: { kind: "rewrite" }, rec: { status: "deferred", error: { code: "breaker_open" }, meta: {} } },
+    { task: { kind: "rewrite" }, rec: { status: "error", error: { code: "timeout" }, meta: {} } },
+  ];
+  const s = summarize(rows);
+  assert.equal(s.ok, 1);
+  assert.equal(s.deferred, 1);
+  assert.equal(s.error, 1);
+  assert.equal(s.errors.timeout, 1);
+  assert.equal(s.errors.breaker_open, undefined);
 });

@@ -407,7 +407,7 @@ function verify(task, rec) {
 function summarize(rows) {
   const byKind = {};
   const errors = {};
-  let ok = 0, err = 0, tok = 0, genMs = 0, qualifierRisk = 0;
+  let ok = 0, err = 0, deferred = 0, tok = 0, genMs = 0, qualifierRisk = 0;
   for (const { task, rec } of rows) {
     byKind[task.kind] = byKind[task.kind] || { ok: 0, error: 0 };
     if (rec.status === "ok") {
@@ -415,13 +415,16 @@ function summarize(rows) {
       tok += (rec.meta && rec.meta.eval_tokens) || 0;
       genMs += (rec.meta && rec.meta.eval_ms) || 0;
       if (rec.meta && rec.meta.qualifier_risk && rec.meta.qualifier_risk.risk) qualifierRisk++;
+    } else if (rec.status === "deferred") {
+      deferred++;
+      byKind[task.kind].deferred = (byKind[task.kind].deferred || 0) + 1;
     } else {
       err++; byKind[task.kind].error++;
       const c = (rec.error && rec.error.code) || "error";
       errors[c] = (errors[c] || 0) + 1;
     }
   }
-  return { total: rows.length, ok, error: err, byKind, errors, eval_tokens: tok,
+  return { total: rows.length, ok, error: err, deferred, byKind, errors, eval_tokens: tok,
     qualifier_risk: qualifierRisk,
     avg_tok_per_s: genMs ? Number((tok / (genMs / 1000)).toFixed(1)) : null };
 }
@@ -439,6 +442,7 @@ function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fall
   L.push("| 任务数 | " + stats.total + " |");
   L.push("| 成功 | " + stats.ok + " |");
   L.push("| 失败 | " + stats.error + " |");
+  L.push("| 未执行（熔断） | " + stats.deferred + " |");
   L.push("| 成功率 | " + (stats.total ? ((stats.ok / stats.total) * 100).toFixed(2) : "0") + "% |");
   L.push("| 平均生成速度 | " + (stats.avg_tok_per_s || "?") + " tok/s |");
   L.push("| 切块长文 | " + merges.length + " |");
@@ -490,4 +494,4 @@ function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fall
 
 const isDirect = process.argv[1] && /orchestrator\.mjs$/.test(process.argv[1]);
 if (isDirect) main().catch((e) => { console.error("fatal", e); process.exit(2); });
-export { main, batchExitCode, verify };
+export { main, batchExitCode, verify, summarize };
