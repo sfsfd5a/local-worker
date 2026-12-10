@@ -57,6 +57,7 @@
 | P0 | egress 四档字段 | 是 | out/<id>.json 与 fallback.jsonl 均带 egress_level；默认 L0；L2/L3 带 local_draft_sha1；secret 只允许 L0 |
 | P1 | min_quality / 难度层 | 否（1.x） | 任务显式 min_quality:"high" 直接进 worth_cloud，不进本地执行 |
 | P1 | token 账本 | 否（1.x） | 每任务 meta.local_tokens；补位回写 meta.cloud_tokens；report 按 worth_cloud / quality_insufficient 分列 |
+| P1 | 窗口失败率兜底 | 否（1.x） | 同一 `model\|kind` 最近 10 条失败率 > 50% 即熔断；补住「模型级但表现为 schema_invalid」的场景（0.5.1 把它列为任务级，未计数） |
 | doc | supervisor-v1.md | — | 六项未实现合并成一篇并标"未实现"（见同目录 supervisor-v1.md） |
 
 ## 4. 风险与验证边界

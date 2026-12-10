@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { CLOSED, HALF_OPEN, OPEN, createBreaker, isCountableFailure } from "../src/circuit-breaker.mjs";
 
 function clock(start = 0) { let t = start; return { now: () => t, advance: (ms) => { t += ms; } }; }
@@ -105,4 +108,39 @@ test("参数校验", () => {
   assert.throws(() => createBreaker({ threshold: 0 }), TypeError);
   assert.throws(() => createBreaker({ threshold: 1.5 }), TypeError);
   assert.throws(() => createBreaker({ cooldownMs: -1 }), TypeError);
+});
+
+test("重启后 open 状态保持，冷却未到不放行", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lw-brk-"));
+  try {
+    const b1 = createBreaker({ threshold: 1, cooldownMs: 60_000, stateDir: dir, model: "m:1" });
+    b1.record(false, { code: "timeout", countable: true });
+    assert.equal(b1.state().state, OPEN);
+    const b2 = createBreaker({ threshold: 1, cooldownMs: 60_000, stateDir: dir, model: "m:1" });
+    assert.equal(b2.state().state, OPEN);
+    assert.equal(b2.state().trips, 1);
+    assert.equal(b2.allow(), false, "重启后冷却未到，不应放行");
+    assert.ok(b2.file.endsWith("breaker-m_1.json"));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("冷却后重启保持 half_open，仍只放一条试探", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lw-brk-"));
+  try {
+    let t = 0;
+    const now = () => t;
+    const b1 = createBreaker({ threshold: 1, cooldownMs: 1000, stateDir: dir, model: "m", now });
+    b1.record(false, { code: "timeout", countable: true });
+    t = 1000;
+    assert.equal(b1.allow(), true);
+    assert.equal(b1.state().state, HALF_OPEN);
+    const b2 = createBreaker({ threshold: 1, cooldownMs: 1000, stateDir: dir, model: "m", now });
+    assert.equal(b2.state().state, HALF_OPEN);
+    assert.equal(b2.allow(), true);
+    assert.equal(b2.allow(), false, "试探进行中不再放行");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

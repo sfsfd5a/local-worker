@@ -45,6 +45,7 @@ const args = parseArgs(process.argv.slice(2));
 const ROOT = path.resolve(args.root);
 const TASKS_FILE = path.resolve(ROOT, args.tasks);
 const OUT_DIR = path.resolve(ROOT, args.out);
+const STATE_DIR = process.env.LW_STATE_DIR || path.join(OUT_DIR, "state");
 // 同进程内多次 main()（orchestrator 分阶段、测试）复用同一把锁，不重复抢占。
 let heldLock = null;
 
@@ -510,7 +511,7 @@ async function main() {
       switchLog.push(key); currentModel = key;
     }
     console.log("\n[model] " + key + " (" + group.length + " 条)");
-    const breaker = args.noBreaker ? null : createBreaker({ threshold: args.breakerThreshold || 3 });
+    const breaker = args.noBreaker ? null : createBreaker({ threshold: args.breakerThreshold || 3, stateDir: STATE_DIR, model: key });
 
     for (const task of group) {
       const p = path.join(OUT_DIR, task.id + ".json");

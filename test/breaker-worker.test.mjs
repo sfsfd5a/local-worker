@@ -84,3 +84,20 @@ test("任务级失败（context_overflow）不熔断：5 条全跑、exit 1、�
     await fs.rm(env.root, { recursive: true, force: true });
   }
 });
+
+test("重启后熔断保持：第二次运行直接全部 deferred，不再打模型", async () => {
+  const env = await boot("timeout");
+  try {
+    assert.equal(await runWorker(env), 11);
+    const exit2 = await runWorker(env);
+    assert.equal(exit2, 11, "重启后仍应 exit 11");
+    const summary = JSON.parse(await fs.readFile(path.join(env.root, "out", "run-summary.json"), "utf8"));
+    assert.equal(summary.breaker.deferred, 5, "第二次运行 5 条全部未执行");
+    assert.equal(summary.error, 0, "没有新的失败");
+    const r = JSON.parse(await fs.readFile(path.join(env.root, "out", "b-1.json"), "utf8"));
+    assert.equal(r.status, "deferred");
+  } finally {
+    await new Promise((r) => env.server.close(r));
+    await fs.rm(env.root, { recursive: true, force: true });
+  }
+});

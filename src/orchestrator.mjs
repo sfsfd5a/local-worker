@@ -114,6 +114,8 @@ async function main() {
     throw e;
   }
   process.env.LW_LOCK_HELD = "1";
+  // 三个阶段共用一份熔断状态：按模型落盘，重启后仍能拒绝已知坏模型。
+  process.env.LW_STATE_DIR = path.join(OUT, "state");
 
   const all = [];
   for (const line of (await fs.readFile(TASKS, "utf8")).split(/\r?\n/)) {
@@ -281,6 +283,13 @@ async function main() {
       reason: (r.rec.error && r.rec.error.code) || "error",
       timeout_ms: (r.rec.error && r.rec.error.timeout_ms) || null,
     };
+    if (r.rec.status === "deferred") {
+      entry.stage = "none";
+      entry.bytes = 0;
+      entry.executed = false;
+      fallback.push(entry);
+      continue;
+    }
     const mergeRel = "work/" + r.task.id + ".merge.txt";
     const mergeBuf = r.rec.meta && r.rec.meta.chunked
       ? await fs.readFile(path.resolve(ROOT, mergeRel)).catch(() => null)
@@ -292,6 +301,7 @@ async function main() {
       entry.bytes = mergeBuf.length;
     } else {
       entry.stage = "task";
+      entry.executed = true;
       const buf = await fs.readFile(path.resolve(ROOT, r.task.input)).catch(() => null);
       entry.bytes = buf ? buf.length : null;
     }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 — 熔断持久化与 deferred 语义
+
+- `createBreaker({ stateDir, model })`：状态落到 `stateDir/breaker-<model>.json`，启动时读回（B v0.5 §8.2）；`state === open` 且冷却已过则启动即 `half_open`，只放一条试探。
+- `worker` 的状态目录：`LW_STATE_DIR` 优先，否则 `<out>/state`；`orchestrator` 设为 `<out>/state`，三个阶段共用一份熔断状态。
+- `fallback.jsonl` 的 `deferred` 条目：`stage:"none"`、`bytes:0`、`executed:false`，B 侧不得补位，转 dead_letter 标 `not_executed`。
+- 新增测试：熔断 12 条（含「重启后 open 保持」「冷却后 half_open 保持」）、集成 3 条（含「重启后第二次运行全 deferred、不再打模型」）。
+- 文档：README 增退出码表（0/1/2/10/11/12）与锁/schema 失败两条已知限制；benchmarks 说明 110 秒与 190 秒不可横比；workflow 增 `reason` 枚举与 deferred 语义；B 侧 v0.5 契约 §2 同步。
+
 ## 0.5.1 — 熔断只数模型级失败
 
 - `createBreaker.record(ok, { code, countable })`：只有 `timeout` / `network` / `http_429` / `http_5xx` / `oom` 计入连续失败；第二个参数传字符串仍兼容。

@@ -100,6 +100,8 @@ worker 与 orchestrator 在同一进程内协作，不需要子进程权限。�
 
 不含输入路径、正文与错误原文；需要路径时加 `--include-path-in-manifest`。合并阶段失败的条目带 `stage: "merge"`、`merge_input_path` 与 `merge_input_sha1`，补位端优先读合并输入。
 
+`reason` 枚举：`context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`、`model_missing`、`breaker_open` 等。熔断条目的 `stage` 为 `"none"`、`bytes` 为 0、`executed` 为 `false`：它表示**未执行**，不是失败，补位端不应读取正文或尝试补位，应跳过或转 `dead_letter` 标 `not_executed`。
+
 补位端先确认授权：任务行里 `"cloud_allowed": true`；`secret` 任务还要一条审批：
 
 ```bash

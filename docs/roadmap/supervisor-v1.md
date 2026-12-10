@@ -10,6 +10,8 @@
 - B 是无人值守流水线：出境由策略 + 令牌决定，人不参与逐条决定，但责任不转移（B v0.5 §0）。
 - 两条边界：循环归属、出境授权（A v0.4 §0）。
 
+> 0.5.0–0.5.2 已落地：熔断（含状态持久化到 `state/breaker-<model>.json`）、run.lock（单机 TTL）、egress 四档字段。仍缺：supervisor 本体、审批门插件化、多机租约/fencing、dead_letter、drain。
+
 ## 1. 职责划分
 
 | 能力 | A | B | 0.4.4 现状 |
