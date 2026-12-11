@@ -32,7 +32,7 @@
 ## 2. 读表须知
 
 - 词数按“连字符算一个词”计（`brain-computer` 计 1），比 Word 的差异通常 ≤ 2。
-- 句长 sd 是同一次输出内部的离散度，越小越“工整”；均值 17 / sd 5 左右是这批稿子的典型值。
+- 句长 sd 是同一次输出内部的离散度，越小越“工整”；均值 17 / sd 5 左右是这批稿子的典型值。**但 sd 小不是 AI 证据**：同模型换 prompt 可出现 17.2/5.4 与 10.8/3.9 的差别，且 13 轮同时改过模型、温度和编辑策略，不能把“均匀”归因给模型身份。
 - 禁用词表默认：delve / landscape / crucial / This shows / This demonstrates / It is important to note / In conclusion；可用 `--phrases` 覆盖。
 - `out-essay/essay-qwen` 不存在：首轮 qwen 被人工终止，没有落盘，也没有超时记录。这是**已知的取证缺口**。
 
