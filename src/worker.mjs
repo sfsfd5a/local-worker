@@ -271,7 +271,7 @@ function buildResult(task, inputText, r, attempts) {
   };
   if (!content.trim() && task.kind !== "embed") {
     const e = mkErr("empty_content", "content 为空（思考吃满或输出被截断），reasoning_chars=" + reasoning.length);
-    e.truncated = meta.truncated; e.eval_tokens = meta.eval_tokens;
+    e.truncated = meta.truncated; e.prompt_tokens = meta.prompt_tokens; e.eval_tokens = meta.eval_tokens;
     throw e;
   }
   if (task.format === "json" || task.schema) {
@@ -280,7 +280,7 @@ function buildResult(task, inputText, r, attempts) {
       parsed = JSON.parse(stripFences(content));
     } catch (e) {
       const err = mkErr("schema_invalid", "输出不是合法 JSON: " + content.slice(0, 120));
-      err.truncated = meta.truncated; err.eval_tokens = meta.eval_tokens;
+      err.truncated = meta.truncated; err.prompt_tokens = meta.prompt_tokens; err.eval_tokens = meta.eval_tokens;
       throw err;
     }
     checkRequired(parsed, requiredFieldsFor(task), task.id);
@@ -399,7 +399,7 @@ async function runEmbeds(tasks) {
         results.push({
           task,
           output: { vector, dim: vector.length, model },
-          meta: { time_ms: Math.round(per), tok_per_s: null, prompt_tokens: 0, eval_tokens: 0 },
+          meta: { time_ms: Math.round(per), tok_per_s: null, prompt_tokens: Math.round((j.prompt_eval_count || 0) / batch.length), eval_tokens: 0 },
         });
       });
     }
@@ -538,7 +538,7 @@ async function main() {
           const err = await writeResult(r.task, r.output, r.meta, null);
           if (err) summary.error++; else summary.ok++;
           await appendLedger(OUT_DIR, { at: new Date().toISOString(), id: r.task.id, kind: r.task.kind,
-            model: r.task.model, source: "local", status: "ok", prompt_tokens: 0, completion_tokens: 0,
+            model: r.task.model, source: "local", status: "ok", prompt_tokens: r.meta.prompt_tokens || 0, completion_tokens: r.meta.eval_tokens || 0,
             time_ms: r.meta.time_ms || 0, tok_per_s: null });
         }
       } catch (e) {
@@ -623,7 +623,7 @@ async function main() {
         await fs.rm(path.join(STATE_DIR, "inflight.json"), { force: true }).catch(() => {});
         await appendLedger(OUT_DIR, { at: new Date().toISOString(), id: task.id, kind: task.kind,
           model: task.model, source: "local", status: "ok",
-          prompt_tokens: meta.prompt_eval_count || 0, completion_tokens: meta.eval_count || 0,
+          prompt_tokens: meta.prompt_tokens || 0, completion_tokens: meta.eval_tokens || 0,
           time_ms: meta.time_ms || 0, tok_per_s: meta.tok_per_s || null });
         if (breaker) breaker.record(true);
         summary.ok++; m.ok++;
@@ -716,7 +716,7 @@ async function writeError(task, e, attempts) {
     meta: { attempts, semantic_audit: { status: "unchecked", reason: "error" } } };
   await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
   await appendLedger(OUT_DIR, { at: new Date().toISOString(), id: task.id, kind: task.kind,
-    model: task.model, source: "local", status: res.status, prompt_tokens: 0, completion_tokens: 0,
+    model: task.model, source: "local", status: res.status, prompt_tokens: e.prompt_tokens || 0, completion_tokens: e.eval_tokens || 0,
     time_ms: null, tok_per_s: null }).catch(() => {});
 }
 

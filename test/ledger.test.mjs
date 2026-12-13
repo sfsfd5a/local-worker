@@ -41,3 +41,14 @@ test("写报告生成 md 与 json", async () => {
   assert.match(md, /token 账本/);
   await fs.access(path.join(dir, "ledger-summary.json"));
 });
+
+test("writeReport 合并 chunk 账本", async () => {
+  const dir = await tmp();
+  const chunks = path.join(dir, "chunks");
+  await appendLedger(dir, { id: "a", kind: "summary", source: "local", prompt_tokens: 10, completion_tokens: 5 });
+  await appendLedger(chunks, { id: "a-c1", kind: "summary", source: "local", prompt_tokens: 7, completion_tokens: 3 });
+  const { summary } = await writeReport(dir, { pricing: {}, extraDirs: [chunks] });
+  assert.equal(summary.calls, 2);
+  assert.equal(summary.all_cloud.tokens, 25);
+  assert.equal(summary.local.prompt_tokens, 17);
+});

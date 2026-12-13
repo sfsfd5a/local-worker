@@ -113,8 +113,9 @@ export function markdown(summary, { dir } = {}) {
   return L.join("\n") + "\n";
 }
 
-export async function writeReport(dir, { pricing } = {}) {
+export async function writeReport(dir, { pricing, extraDirs = [] } = {}) {
   const records = await readLedger(dir);
+  for (const d of extraDirs) records.push(...await readLedger(d));
   const summary = summarize(records, pricing);
   const md = markdown(summary, { dir });
   await fs.mkdir(dir, { recursive: true });

@@ -308,7 +308,7 @@ async function main() {
       id: r.task.id, kind: r.task.kind, model: r.task.model,
       ...(args.includePath ? { input: r.task.input } : {}),
       input_sha1: r.rec.input_sha1 || r.task.__sha || null,
-      classification: r.task.classification || "secret",
+      classification: r.task.classification || "untagged",
       cloud_allowed: r.task.cloud_allowed === true,
       reason: (r.rec.error && r.rec.error.code) || "error",
       timeout_ms: (r.rec.error && r.rec.error.timeout_ms) || null,
@@ -368,7 +368,7 @@ async function main() {
   const approvalsDir = path.resolve(ROOT, "approvals");
   for (const f of fallback) {
     if (!f.cloud_allowed) { cloudBlocked++; continue; }
-    if (f.classification === "secret") {
+    if (f.classification === "secret" || f.classification === "untagged") {
       const hasApproval = await fs.access(path.join(approvalsDir, f.id + ".json")).then(() => true).catch(() => false);
       if (!hasApproval) pendingApproval++;
     }
@@ -381,7 +381,7 @@ async function main() {
   const qualityFailed = rows.filter((r) => r.rec.error && r.rec.error.code === "quality_below_min").length;
   const autoCount = fallback.filter((f) => f.auto).length;
   let ledgerSummary = null;
-  try { ledgerSummary = (await writeReport(OUT, { pricing: (activePolicy && activePolicy.pricing) || {} })).summary; } catch { /* 账本失败不影响报告 */ }
+  try { ledgerSummary = (await writeReport(OUT, { pricing: (activePolicy && activePolicy.pricing) || {}, extraDirs: [path.join(OUT, "chunks")] })).summary; } catch { /* 账本失败不影响报告 */ }
   let report = renderReport(stats, rows, spot, normalSummary, chunkSummary, merges, Date.now() - t0, fallback, fallbackReport)
     + "\n云端门禁: 阻断 " + cloudBlocked + " 条（未 cloud_allowed），待审批 " + pendingApproval + " 条\n";
   report += "\n## 语义与成本\n";
@@ -406,7 +406,7 @@ async function main() {
     rows: rows.map((r) => ({ id: r.task.id, kind: r.task.kind, model: r.task.model,
       status: r.rec.status, code: (r.rec.error && r.rec.error.code) || null,
       tok_per_s: (r.rec.meta && r.rec.meta.tok_per_s) || null,
-      classification: r.task.classification || "secret",
+      classification: r.task.classification || "untagged",
       provenance: r.rec.provenance || "local",
       egress_level: (r.rec.meta && r.rec.meta.egress_level) || resolveEgressLevel(r.task).level,
       qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null,
@@ -573,7 +573,7 @@ function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fall
     L.push("| id | kind | 分类 | 原因 | 输入 |");
     L.push("|---|---|---|---|---|");
     for (const f of fallbackReport) {
-      L.push("| " + f.id + " | " + f.kind + " | " + (f.classification || "secret") + " | " + f.reason + " | " + (f.input || "?") + " |");
+      L.push("| " + f.id + " | " + f.kind + " | " + (f.classification || "untagged") + " | " + f.reason + " | " + (f.input || "?") + " |");
     }
     L.push("");
     L.push("补位前先看上面这张表；导入结果用: node src/fallback.mjs --show <id> / --import <id> <文件>");
