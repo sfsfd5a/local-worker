@@ -11,7 +11,9 @@
 - `lock.mjs`：fencing 计数、`isOwner`、`drain` 标记与 `node src/lock.mjs --out <dir>` CLI；`LW_LOCK_TTL_MS` 可调 TTL。
 - `worker.mjs`：SIGINT/SIGTERM 优雅停机（退出码 130）、锁被接管退出码 13、`inflight.json` + `recovered.jsonl` 的 SIGKILL 恢复标记。
 - `docs/contracts-1.0.md`：任务/结果/fallback/退出码/CLI 的冻结候选，`schema_version` 规则定稿。
-- 测试：新增 8 个测试文件，总计 133/133。
+- `repair.mjs`：长度超限三档处置，`--repair relax,reformat,cloud` 按序尝试；`relax` 默认把 summary/points 上限抬到 90/180，`reformat` 仍按严格上限重试，`cloud` 留给补位队列；默认不写 `--repair` 时仍是 `reformat`，不静默放松验收。orchestrator 复核会识别 `meta.repair=relax`，不会二次判死。
+- 200 条整批复跑：strict 192/200、625 秒、72.0 tok/s；放宽链 196/200（4 条按 90/180 接受，4 条 158 字回显入补位队列）；25 条回归 25/25、127 秒。
+- 测试：新增 9 个测试文件，总计 144/144。
 
 ## 0.5.4 — essay-stats 字数区间
 
