@@ -12,6 +12,9 @@ import crypto from "node:crypto";
 import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, resolveEgressLevel, validateOutput, withQualifierRule } from "./contracts.mjs";
 import { createBreaker, isCountableFailure } from "./circuit-breaker.mjs";
 import { acquire } from "./lock.mjs";
+import { appendLedger } from "./ledger.mjs";
+import { auditSemantic } from "./semantic-audit.mjs";
+import { pointsSummaryGap, rewriteFidelityRisk } from "./quality.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 
@@ -48,6 +51,45 @@ const OUT_DIR = path.resolve(ROOT, args.out);
 const STATE_DIR = process.env.LW_STATE_DIR || path.join(OUT_DIR, "state");
 // 同进程内多次 main()（orchestrator 分阶段、测试）复用同一把锁，不重复抢占。
 let heldLock = null;
+// orchestrator 用不同 query 多次 import 本模块；停止状态必须跨实例共享。
+const STOP = globalThis.__LW_STOP_STATE__ || (globalThis.__LW_STOP_STATE__ = { stopping: false, lockLost: false, drained: false });
+
+function installSignals() {
+  if (globalThis.__LW_SIGNALS_INSTALLED__) return;
+  globalThis.__LW_SIGNALS_INSTALLED__ = true;
+  const onStop = (sig) => {
+    if (STOP.stopping) return;
+    STOP.stopping = true;
+    console.error("[stop] 收到 " + sig + "，完成当前任务后退出");
+  };
+  process.on("SIGINT", () => onStop("SIGINT"));
+  process.on("SIGTERM", () => onStop("SIGTERM"));
+}
+
+async function recoverInflight() {
+  const p = path.join(STATE_DIR, "inflight.json");
+  const rec = await readJson(p);
+  if (!rec) return;
+  await fs.appendFile(path.join(OUT_DIR, "recovered.jsonl"),
+    JSON.stringify({ id: rec.id, started_at: rec.started_at || null, recovered_at: new Date().toISOString() }) + "\n",
+    "utf8").catch(() => {});
+  await fs.rm(p, { force: true }).catch(() => {});
+  console.log("[recover] 上次中断在 " + rec.id + "；已记 recovered.jsonl，可按续跑规则重跑");
+}
+
+async function lockOk() {
+  if (!heldLock || !heldLock.isOwner) return true;
+  if (await heldLock.isDraining()) {
+    STOP.drained = true; STOP.stopping = true;
+    console.error("[drain] run.lock 已标记 drain，完成当前任务后退出");
+    return false;
+  }
+  if (await heldLock.isOwner()) return true;
+  STOP.lockLost = true;
+  STOP.stopping = true;
+  console.error("[lock] run.lock 已被接管（fencing " + (heldLock.fencing || 0) + "），停止写入");
+  return false;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -398,10 +440,11 @@ async function reconcileFallback() {
 }
 
 async function main() {
+  installSignals();
   await fs.mkdir(OUT_DIR, { recursive: true });
   if (process.env.LW_LOCK_HELD !== "1" && !heldLock) {
     try {
-      const lock = await acquire(OUT_DIR);
+      const lock = await acquire(OUT_DIR, { ttlMs: Number(process.env.LW_LOCK_TTL_MS) || undefined });
       heldLock = lock;
       process.on("exit", () => { try { lock.releaseSync(); } catch { /* 已释放 */ } });
     } catch (e) {
@@ -413,6 +456,7 @@ async function main() {
       throw e;
     }
   }
+  await recoverInflight();
   await reconcileFallback();
   const raw = await fs.readFile(TASKS_FILE, "utf8");
   const tasks = [];
@@ -458,6 +502,8 @@ async function main() {
     if (key.startsWith("embed:")) {
       const todo = [];
       for (const t of group) {
+        if (STOP.stopping) break;
+        if (!(await lockOk())) break;
         const p = path.join(OUT_DIR, t.id + ".json");
         const inputText = await fs.readFile(path.resolve(ROOT, t.input), "utf8").catch(() => null);
         if (inputText === null) {
@@ -487,9 +533,13 @@ async function main() {
       try {
         const rs = await runEmbeds(todo);
         for (const r of rs) {
-            if (eb) eb.record(true);
+          if (eb) eb.record(true);
+          r.meta.semantic_audit = { status: "unchecked", reason: "embed" };
           const err = await writeResult(r.task, r.output, r.meta, null);
           if (err) summary.error++; else summary.ok++;
+          await appendLedger(OUT_DIR, { at: new Date().toISOString(), id: r.task.id, kind: r.task.kind,
+            model: r.task.model, source: "local", status: "ok", prompt_tokens: 0, completion_tokens: 0,
+            time_ms: r.meta.time_ms || 0, tok_per_s: null });
         }
       } catch (e) {
         if (eb) eb.record(false, { code: e.code, countable: isCountableFailure(e.code) });
@@ -524,6 +574,8 @@ async function main() {
     const breaker = args.noBreaker ? null : createBreaker({ threshold: args.breakerThreshold || 3, stateDir: STATE_DIR, model: key });
 
     for (const task of group) {
+      if (STOP.stopping) break;
+      if (!(await lockOk())) break;
       const p = path.join(OUT_DIR, task.id + ".json");
       const inputText = await fs.readFile(path.resolve(ROOT, task.input), "utf8").catch(() => null);
       if (!inputText) {
@@ -557,10 +609,22 @@ async function main() {
       }
       m.tasks++;
       const t0 = Date.now();
+      await fs.mkdir(STATE_DIR, { recursive: true });
+      await atomicWrite(path.join(STATE_DIR, "inflight.json"), JSON.stringify({ id: task.id, started_at: new Date().toISOString() }));
       try {
         const r = await runChatTask(task);
         const meta = Object.assign({}, r.meta, { time_ms: Date.now() - t0 });
+        meta.semantic_audit = auditSemantic(task, { status: "ok", output: r.output });
+        meta.audit_result = {
+          rewrite_fidelity_risk: rewriteFidelityRisk(task, r.inputText || inputText, r.output),
+          points_summary_gap: pointsSummaryGap(r.output),
+        };
         await writeResult(task, r.output, meta, null);
+        await fs.rm(path.join(STATE_DIR, "inflight.json"), { force: true }).catch(() => {});
+        await appendLedger(OUT_DIR, { at: new Date().toISOString(), id: task.id, kind: task.kind,
+          model: task.model, source: "local", status: "ok",
+          prompt_tokens: meta.prompt_eval_count || 0, completion_tokens: meta.eval_count || 0,
+          time_ms: meta.time_ms || 0, tok_per_s: meta.tok_per_s || null });
         if (breaker) breaker.record(true);
         summary.ok++; m.ok++;
         m.load_ms += meta.load_ms || 0;
@@ -572,6 +636,7 @@ async function main() {
         if (breaker) breaker.record(false, { code: e.code, countable: isCountableFailure(e.code) });
         summary.error++; m.error++;
         m.total_ms += Date.now() - t0;
+        await fs.rm(path.join(STATE_DIR, "inflight.json"), { force: true }).catch(() => {});
         await writeError(task, e, e.attempts || 1);
         console.log("[fail] " + task.id + " [" + (e.code || "error") + "] " + e.message);
       }
@@ -580,6 +645,8 @@ async function main() {
 
   if (breakers.length) summary.breaker = { open: true, threshold: args.breakerThreshold || 3, models: breakers, deferred: summary.deferred };
   summary.finished = new Date().toISOString();
+  summary.interrupted = STOP.stopping;
+  summary.lock_lost = STOP.lockLost;
   summary.elapsed_ms = Date.now() - startedAt.getTime();
   summary.switch_count = Math.max(0, switchLog.length - 1);
   summary.model_order = switchLog;
@@ -594,7 +661,9 @@ async function main() {
       " load=" + v.load_ms + "ms");
   }
   if (heldLock) { await heldLock.release(); heldLock = null; }
-  if (summary.breaker) process.exitCode = 11;
+  if (STOP.lockLost) process.exitCode = 13;
+  else if (STOP.stopping && !STOP.drained) process.exitCode = 130;
+  else if (summary.breaker) process.exitCode = 11;
   else if (summary.error > 0) process.exitCode = 1;
 }
 
@@ -644,10 +713,14 @@ async function writeError(task, e, attempts) {
       needed: e.needed ?? null, available: e.available ?? null, timeout_ms: e.timeout_ms ?? null,
       retryable: !!e.retryable, details: e.details ?? null,
       truncated: e.truncated ?? null, eval_tokens: e.eval_tokens ?? null },
-    meta: { attempts } };
+    meta: { attempts, semantic_audit: { status: "unchecked", reason: "error" } } };
   await atomicWrite(path.join(OUT_DIR, task.id + ".json"), JSON.stringify(res, null, 2));
+  await appendLedger(OUT_DIR, { at: new Date().toISOString(), id: task.id, kind: task.kind,
+    model: task.model, source: "local", status: res.status, prompt_tokens: 0, completion_tokens: 0,
+    time_ms: null, tok_per_s: null }).catch(() => {});
 }
 
 const isDirect = process.argv[1] && /worker\.mjs$/.test(process.argv[1]);
 if (isDirect) main().catch((e) => { console.error("fatal: " + (e && e.stack || e)); process.exit(2); });
 export { main };
+export function isStopping() { return STOP.stopping; }

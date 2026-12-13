@@ -11,6 +11,11 @@ import crypto from "node:crypto";
 import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, resolveEgressLevel, validateOutput } from "./contracts.mjs";
 import { splitText } from "./chunk.mjs";
 import { acquire } from "./lock.mjs";
+import { auditSemantic, countSemantic } from "./semantic-audit.mjs";
+import { crossChunkRisk, difficultyScore, pointsSummaryGap, qualityScore, rewriteFidelityRisk } from "./quality.mjs";
+import { decorateAutoFallback } from "./autofallback.mjs";
+import { loadPolicy } from "./approvals.mjs";
+import { writeReport } from "./ledger.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 const args = parse(process.argv.slice(2));
@@ -36,6 +41,12 @@ function parse(argv) {
     else if (a === "--trust-existing") o.trustExisting = true;
     else if (a === "--trust-provenance") o.trustCloud = argv[++i] === "cloud";
     else if (a === "--include-path-in-manifest") o.includePath = true;
+    else if (a === "--strict-semantic") o.strictSemantic = true;
+    else if (a === "--auto-fallback") o.autoFallback = true;
+    else if (a === "--auto-budget") o.autoBudget = Number(argv[++i]);
+    else if (a === "--auto-max") o.autoMax = Number(argv[++i]);
+    else if (a === "--policy") o.policyPath = argv[++i];
+    else if (a === "--allow-policy") o.allowPolicy = true;
   }
   return o;
 }
@@ -79,7 +90,7 @@ async function runWorker(tasksRel, outRel, label) {
   await mod.main();
   const code = process.exitCode || 0;
   process.exitCode = 0;
-  return { code, label };
+  return { code, label, stopping: !!(mod.isStopping && mod.isStopping()) };
 }
 
 async function readJson(p, dflt) {
@@ -101,7 +112,7 @@ async function main() {
   // 同目录只允许一个 orchestrator：worker 各阶段复用同一把锁，靠 LW_LOCK_HELD 跳过。
   try {
     if (!heldLock) {
-      heldLock = await acquire(OUT);
+      heldLock = await acquire(OUT, { ttlMs: Number(process.env.LW_LOCK_TTL_MS) || undefined });
       const lock = heldLock;
       process.on("exit", () => { try { lock.releaseSync(); } catch { /* 已释放 */ } });
     }
@@ -114,6 +125,11 @@ async function main() {
     throw e;
   }
   process.env.LW_LOCK_HELD = "1";
+  if (heldLock && heldLock.isDraining && await heldLock.isDraining()) {
+    console.error("[drain] run.lock 已标记 drain，不再开始新批次");
+    process.exitCode = 13;
+    return;
+  }
   // 三个阶段共用一份熔断状态：按模型落盘，重启后仍能拒绝已知坏模型。
   process.env.LW_STATE_DIR = path.join(OUT, "state");
 
@@ -152,6 +168,8 @@ async function main() {
 
   const chunkTasks = [];
   const plan = [];
+  const chunkMap = new Map();
+  let interrupted = false;
   for (const o of oversized) {
     const parts = splitText(o.text, o.budget);
     const ids = [];
@@ -165,6 +183,7 @@ async function main() {
         system: (o.task.system || "") + " 这是长文的一个片段（第 " + (k + 1) + "/" + parts.length + " 段），只处理本段。",
       }));
     }
+    chunkMap.set(o.task.id, ids);
     plan.push({ id: o.task.id, task: o.task, chunks: ids });
     console.log("[chunk] " + o.task.id + " -> " + parts.length + " 段");
   }
@@ -175,6 +194,8 @@ async function main() {
     console.log("[run] chunk tasks=" + chunkTasks.length);
     const r = await runWorker("work/chunks.jsonl", OUT_REL + "/chunks", "chunks");
     chunkSummary = await readJson(path.join(CHUNK_OUT, "run-summary.json"), null);
+    if (r.stopping) interrupted = true;
+    if (heldLock && await heldLock.isDraining()) interrupted = true;
     console.log("[run] chunk worker exit=" + r.code);
   }
 
@@ -227,19 +248,23 @@ async function main() {
       merges.push({ id: p.id, kind: "text", text: outs.map((o) => o.text || "").join("\n\n"), chunks: outs.length });
     }
   }
-  if (mergeTasks.length) {
+  if (!interrupted && mergeTasks.length) {
     await fs.writeFile(path.join(WORK, "merge.jsonl"), mergeTasks.map((t) => JSON.stringify(t)).join("\n") + "\n", "utf8");
     console.log("[run] merge tasks=" + mergeTasks.length);
     const r = await runWorker("work/merge.jsonl", OUT_REL + "/merge", "merge");
+    if (r.stopping) interrupted = true;
+    if (heldLock && await heldLock.isDraining()) interrupted = true;
     console.log("[run] merge worker exit=" + r.code);
   }
 
   let normalSummary = null;
-  if (normal.length) {
+  if (!interrupted && normal.length) {
     await fs.writeFile(path.join(WORK, "normal.jsonl"), normal.map((t) => JSON.stringify(t)).join("\n") + "\n", "utf8");
     console.log("[run] normal tasks=" + normal.length);
     const r = await runWorker("work/normal.jsonl", OUT_REL, "normal");
     normalSummary = await readJson(path.join(OUT, "run-summary.json"), null);
+    if (r.stopping) interrupted = true;
+    if (heldLock && await heldLock.isDraining()) interrupted = true;
     console.log("[run] normal worker exit=" + r.code);
   }
 
@@ -267,11 +292,16 @@ async function main() {
       rec = verify(task, rec);
       // 校验失败要落盘，否则 --trust-existing 和 fallback reconcile 会继续把它当 ok。
       if (before === "ok" && rec.status !== "ok") await writeJson(path.join(OUT, task.id + ".json"), rec);
+      if (rec.status === "ok") {
+        const beforeQuality = rec.status;
+        rec = await enrichRec(task, rec, chunkMap);
+        if (beforeQuality === "ok" && rec.status !== "ok") await writeJson(path.join(OUT, task.id + ".json"), rec);
+      }
     }
     rows.push({ task, rec });
   }
 
-  const fallback = [];
+  let fallback = [];
   for (const r of rows) {
     if (r.rec.status === "ok") continue;
     const entry = {
@@ -307,6 +337,18 @@ async function main() {
     }
     fallback.push(entry);
   }
+  let activePolicy = null;
+  if (fallback.length && args.autoFallback) {
+    activePolicy = await loadPolicy({ root: ROOT, policyPath: args.policyPath, allowPolicy: args.allowPolicy });
+    const tasksById = {};
+    for (const t of all) tasksById[t.id] = t;
+    fallback = await decorateAutoFallback(fallback, {
+      root: ROOT, tasksById, policy: activePolicy,
+      budgetTokens: args.autoBudget || 0, maxTasks: args.autoMax || 0,
+    });
+  } else {
+    fallback = fallback.map((e) => ({ ...e, auto: false, auto_reason: "disabled" }));
+  }
   if (fallback.length) {
     await fs.writeFile(path.join(OUT, "fallback.jsonl"), fallback.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
     console.log("[fallback] " + fallback.length + " 条转入云端补位队列: " + fallback.map((x) => x.id + "(" + x.reason + ")").join(", "));
@@ -331,8 +373,25 @@ async function main() {
       if (!hasApproval) pendingApproval++;
     }
   }
-  const report = renderReport(stats, rows, spot, normalSummary, chunkSummary, merges, Date.now() - t0, fallback, fallbackReport)
+  const semCounts = countSemantic(rows.map((r) => r.rec.meta && r.rec.meta.semantic_audit).filter(Boolean));
+  const qualityRows = rows.filter((r) => r.rec.meta && r.rec.meta.quality);
+  const avgQuality = qualityRows.length
+    ? Math.round(qualityRows.reduce((s, r) => s + r.rec.meta.quality.score, 0) / qualityRows.length * 100) / 100
+    : null;
+  const qualityFailed = rows.filter((r) => r.rec.error && r.rec.error.code === "quality_below_min").length;
+  const autoCount = fallback.filter((f) => f.auto).length;
+  let ledgerSummary = null;
+  try { ledgerSummary = (await writeReport(OUT, { pricing: (activePolicy && activePolicy.pricing) || {} })).summary; } catch { /* 账本失败不影响报告 */ }
+  let report = renderReport(stats, rows, spot, normalSummary, chunkSummary, merges, Date.now() - t0, fallback, fallbackReport)
     + "\n云端门禁: 阻断 " + cloudBlocked + " 条（未 cloud_allowed），待审批 " + pendingApproval + " 条\n";
+  report += "\n## 语义与成本\n";
+  report += "\n- 语义三态: pass " + semCounts.pass + " / fail " + semCounts.fail + " / unchecked " + semCounts.unchecked + "（unchecked 不等于通过）\n";
+  report += "- 质量分: 平均 " + (avgQuality === null ? "n/a" : avgQuality) + "，min_quality 拦截 " + qualityFailed + " 条\n";
+  report += "- 自动补位: auto " + autoCount + " 条（默认关；需 policy + 审批 + 预算）\n";
+  if (ledgerSummary) report += "- token 账本: 本地 " + (ledgerSummary.local.prompt_tokens + ledgerSummary.local.completion_tokens) +
+    " / 补位 " + (ledgerSummary.cloud.prompt_tokens + ledgerSummary.cloud.completion_tokens) +
+    " / 全云端 " + ledgerSummary.all_cloud.tokens + "\n";
+  if (interrupted) report += "- **本轮被信号中断，报告只覆盖已完成部分。**\n";
   await fs.writeFile(path.join(OUT, "report.md"), report, "utf8");
   await writeJson(path.join(OUT, "report.json"), {
     schema_name: "local-worker/report",
@@ -340,22 +399,70 @@ async function main() {
     cloud_blocked_count: cloudBlocked,
     pending_approval_count: pendingApproval,
     stats,
+    semantic_counts: semCounts,
+    quality_failed_count: qualityFailed,
+    auto_fallback_count: autoCount,
+    interrupted,
     rows: rows.map((r) => ({ id: r.task.id, kind: r.task.kind, model: r.task.model,
       status: r.rec.status, code: (r.rec.error && r.rec.error.code) || null,
       tok_per_s: (r.rec.meta && r.rec.meta.tok_per_s) || null,
       classification: r.task.classification || "secret",
       provenance: r.rec.provenance || "local",
       egress_level: (r.rec.meta && r.rec.meta.egress_level) || resolveEgressLevel(r.task).level,
-      qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null })),
+      qualifier_risk: r.rec.meta && r.rec.meta.qualifier_risk ? r.rec.meta.qualifier_risk.risk : null,
+      semantic_audit: r.rec.meta && r.rec.meta.semantic_audit ? r.rec.meta.semantic_audit.status : null,
+      quality: r.rec.meta && r.rec.meta.quality ? r.rec.meta.quality.score : null,
+      difficulty: r.rec.meta && r.rec.meta.quality ? r.rec.meta.quality.difficulty : null,
+      rewrite_fidelity_risk: r.rec.meta && r.rec.meta.audit_result && r.rec.meta.audit_result.rewrite_fidelity_risk ? r.rec.meta.audit_result.rewrite_fidelity_risk.risk : null,
+      points_summary_gap: r.rec.meta && r.rec.meta.audit_result && r.rec.meta.audit_result.points_summary_gap ? r.rec.meta.audit_result.points_summary_gap.risk : null,
+      cross_chunk_risk: r.rec.meta && r.rec.meta.audit_result && r.rec.meta.audit_result.cross_chunk_risk ? r.rec.meta.audit_result.cross_chunk_risk.risk : null })),
   });
   console.log(report.split("\n").slice(0, 26).join("\n"));
   // 最终退出码以落盘后的 rows 为准，不能用中间 worker 的 exitCode。
   // 熔断优先：任一阶段 open 即 exit 11，避免把 "停手" 报成普通失败。
   const mergeSummary = await readJson(path.join(MERGE_OUT, "run-summary.json"), null);
   const breakerOpened = [chunkSummary, normalSummary, mergeSummary].some((s) => s && s.breaker && s.breaker.open);
+  const lockLost = !!(heldLock && heldLock.isOwner && !(await heldLock.isOwner()));
   if (heldLock) { await heldLock.release(); heldLock = null; }
-  if (breakerOpened) process.exitCode = 11;
+  if (lockLost) process.exitCode = 13;
+  else if (interrupted) process.exitCode = 130;
+  else if (breakerOpened) process.exitCode = 11;
+  else if (args.strictSemantic && semCounts.fail > 0) process.exitCode = 1;
   else if (batchExitCode(stats)) process.exitCode = 1;
+}
+
+async function enrichRec(task, rec, chunkMap) {
+  const m = Object.assign({}, rec.meta || {});
+  const semantic = auditSemantic(task, rec);
+  m.semantic_audit = semantic;
+  let inputText = "";
+  try { inputText = await fs.readFile(path.resolve(ROOT, task.input), "utf8"); } catch { /* 缺失交给 verify */ }
+  const risks = {
+    rewrite_fidelity_risk: rewriteFidelityRisk(task, inputText, rec.output),
+    points_summary_gap: pointsSummaryGap(rec.output),
+    cross_chunk_risk: null,
+  };
+  const ids = chunkMap.get(task.id);
+  if (ids && ids.length) {
+    const outs = [];
+    for (const cid of ids) {
+      const cr = await readJson(path.join(CHUNK_OUT, cid + ".json"), null);
+      if (cr && cr.status === "ok") outs.push(cr.output);
+    }
+    if (outs.length) risks.cross_chunk_risk = crossChunkRisk(outs, rec.output);
+  }
+  m.audit_result = risks;
+  const score = qualityScore({ semantic, auditResult: risks, truncated: !!(rec.meta && rec.meta.truncated) });
+  m.quality = { score, difficulty: difficultyScore(task, inputText.length, ids ? ids.length : 1) };
+  const min = Number(task.min_quality);
+  m.min_quality = Number.isFinite(min) ? min : null;
+  if (Number.isFinite(min) && score < min) {
+    rec.status = "error";
+    rec.error = { code: "quality_below_min", message: "质量分 " + score + " 低于 min_quality " + min, score, min };
+    m.verified = false;
+  }
+  rec.meta = m;
+  return rec;
 }
 
 function batchExitCode(stats) {

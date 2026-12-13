@@ -160,3 +160,12 @@ orchestrator 负责整体编排，不提供 `--ids` / `--limit`；需要挑任�
 - 嵌入请求默认 120 秒超时（可用 `--timeout` 覆盖）；失败会写 `error`，并和其他失败一样进入 fallback 队列。
 - 补位是长尾，不是常态。如果 fallback 占比超过 10%，先查预检与模型选择，而不是加大云端配额。
 - 这套工具**不做语义校验**。`status:"ok"` 只保证结构合法；摘要是否胡说、翻译是否准确，要你自己抽检。
+
+## 8. 0.6 新增（语义 / 成本 / B 侧）
+
+- 语义三态与风险字段：看 `out/<id>.json` 的 `meta.semantic_audit`、`meta.audit_result`、`meta.quality`；`--strict-semantic` 才把语义 fail 计入退出码。
+- token 账本：`node src/ledger.mjs --root <data> --out <dir>`，读 `ledger-summary.md`。
+- 自动补位：`--auto-fallback --policy <file> --allow-policy`；默认关，未过 policy/审批/预算只会写 `auto:false` 与原因。
+- B 侧执行器：先 `--dry-run` 看计划，再 `--execute`；L0/L1 不发正文。
+- 机检信号：`node src/signal-audit.mjs <file> --genre plan`，S-a/S-c 只作初筛。
+- 停机与恢复：SIGINT/SIGTERM 完成当前任务后退出（130）；SIGKILL 后重跑读 `inflight.json` 并写 `recovered.jsonl`；锁被接管退出 13。

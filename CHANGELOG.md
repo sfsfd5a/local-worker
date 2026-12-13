@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0 — 语义三态、账本、B1 执行器
+
+- `semantic-audit.mjs`：`pass` / `fail` / `unchecked` 三态；没有 `expected` 或没有 must 事实一律 unchecked；结果写 `meta.semantic_audit`，默认不阻塞退出码，`--strict-semantic` 才计入失败。
+- `quality.mjs`：`rewrite_fidelity_risk`、`points_summary_gap`、`cross_chunk_risk` 三个风险字段，以及 `quality.score` / `difficulty`；任务可设 `min_quality`，低于门槛改判 `quality_below_min` 并入补位队列。
+- `ledger.mjs`：每次调用记 prompt/completion，生成 `ledger.jsonl` 与 `ledger-summary.md`，输出“全云端 vs 本地+补位”对照；价格可配置。
+- `autofallback.mjs`：自动入队默认关；开启需 policy `enabled:true`、审批（或显式免审批）、预算上限与 max_tasks，三条全过才 `auto:true`。
+- `cloud-executor.mjs`：B1 执行器，读清单 -> 门禁 -> 调云 -> 校验 -> 写回 -> 审计 -> 记账；默认 dry-run；`stage=merge` 读 `merge_input_path`；L0/L1 阻断，L2/L3 出境前 leak scan。
+- `signal-audit.mjs`：S-a 跨节数值矛盾、S-c 方案类时态越界两条可复现检查。
+- `lock.mjs`：fencing 计数、`isOwner`、`drain` 标记与 `node src/lock.mjs --out <dir>` CLI；`LW_LOCK_TTL_MS` 可调 TTL。
+- `worker.mjs`：SIGINT/SIGTERM 优雅停机（退出码 130）、锁被接管退出码 13、`inflight.json` + `recovered.jsonl` 的 SIGKILL 恢复标记。
+- `docs/contracts-1.0.md`：任务/结果/fallback/退出码/CLI 的冻结候选，`schema_version` 规则定稿。
+- 测试：新增 8 个测试文件，总计 133/133。
+
 ## 0.5.4 — essay-stats 字数区间
 
 - `essay-stats` 支持 `--expect-topic`（T1–T5 内置区间，来源 `benchmarks/essay/PLAN-5topics.md` §2）与 `--expect-words 500-600`；`--tolerance` 默认 `0.05`。

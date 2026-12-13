@@ -6,7 +6,9 @@
 
 **把 Ollama 本地模型当作批量工人，而不是 agent。**
 
-local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它只负责把一批机械任务跑完，不运行 agent 循环，也不维护对话历史。参考环境下，25 条回归 25/25、110 秒（0.5.0 实跑；历史 88–190 秒）；200 条压力集 200/200、541 秒。两套任务集不可直接横比，见下方“边界与已知限制”。
+> **当前状态**：代码 0.5.4+1（`bbd1915`）｜已推送 main 与 tag `v0.5.4`，无 GitHub Release｜200 条数据来自 0.2.0｜25 条回归的语义结论是“未判定”，不是“通过”。
+
+local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 JSONL 任务，输出结构化 JSON、可读报告和补位队列。它只负责把一批机械任务跑完，不运行 agent 循环，也不维护对话历史。参考环境下，25 条回归 25/25、110 秒（0.5.0 实跑；历史 88–190 秒）；200 条压力集 200/200、541 秒（0.2.0 数据，0.5.x 未重跑）。两套任务集不可直接横比，见下方“边界与已知限制”。
 
 适合的场景：摘要、翻译、改写、代码审查、文本嵌入，以及任何“输入固定、输出可校验、任务彼此独立”的批处理。长尾失败会进入 `fallback.jsonl`，由你选择的云端模型补位。
 
@@ -25,6 +27,12 @@ local-worker 是一个零运行时依赖的 Node.js 批处理流水线：输入 
 - **map-reduce 切块**：超长文本按预算留余量切开，逐块处理，再合并成最终结果。
 - **句界安全切块**：优先在句子边界切，超长句再退化到标点/码点；不会把代理对切成两半，也不会硬切在句子中间。
 - **本机自动校准**：`calibrate` 实测当前模型的 token 比例、模板开销和生成速度，写成本地配置；换机器不用改代码。
+- **语义三态**：`semantic_audit` 输出 `pass` / `fail` / `unchecked`；没有 `expected` 的任务不冒充通过，默认不阻塞退出码。
+- **结果风险字段**：`rewrite_fidelity_risk`、`points_summary_gap`、`cross_chunk_risk`，只做启发式标记，可被 `min_quality` 用作补位门槛。
+- **token 账本**：每次调用记 prompt/completion，输出“全云端 vs 本地+补位”对照；价格可选。
+- **机检信号**：`signal-audit` 提供 S-a 跨节数值矛盾与 S-c 时态越界两条可复现检查。
+- **B 侧执行器**：读补位清单、过 policy/审批/预算、调云、写回、审计、记账；默认 dry-run。
+- **优雅停机**：SIGINT/SIGTERM 完成当前任务后退出；`inflight.json` 与 `recovered.jsonl` 标记被 SIGKILL 打断的条目；锁带 fencing 与 drain。
 - **语义抽检**：附带 12 条带事实/限定词期望的抽检集和自动评分脚本，把“跑通”和“说对”分开。
 - **按模型分组**：同一模型的任务连续执行，减少显存换入换出；嵌入任务也按模型单独分组。
 - **动态超时**：按 `model|kind` 维护指数滑动平均，阈值随输出预算调整，并剥离冷加载时间。
@@ -160,7 +168,9 @@ tasks.jsonl
 | 2 | 参数错误或门禁拒绝（`fallback --show/--import`） | 已实现 |
 | 10 | `run.lock` 冲突，同目录已有实例 | 0.5.0 起 |
 | 11 | 熔断打开（剩余任务 `deferred`），**优先于 1** | 0.5.0 起 |
-| 12 | `schema_version` 不匹配 / 磁盘满 | 未实现（B 侧） |
+| 12 | `schema_version` 不匹配 / 磁盘满 | 未实现（B 侧预留） |
+| 13 | 锁被接管（fencing 失效）或 drain 拒绝启动 | 0.6.0 起 |
+| 130 | 收到 SIGINT/SIGTERM，完成当前任务后退出 | 0.6.0 起 |
 
 失败时 `status:"error"`，并带 `error.code`（例如 `context_overflow`、`timeout`、`schema_invalid`、`invalid_json_response`、`input_missing`）以及 `needed` / `available`。
 
@@ -273,7 +283,47 @@ cat out-semantic/semantic-report.md
 
 这是**事实覆盖代理指标，不是人工 gold set**。它能发现抽检集标注的事实漏点和限定词漂移；只有当样本标了对应事实时，才会顺带发现事实性错译。它不能判断翻译是否地道、改写是否连贯，也不能替代人工判断文风、准确性和可读性。
 
+## 语义三态与风险字段
+
+`out/<id>.json` 的 `meta` 现在带三块（都可空）：
+
+- `semantic_audit`：`pass` / `fail` / `unchecked`。只有任务带 `expected` 才判定；`unchecked` 不等于通过。
+- `audit_result`：改写保真、points 与 summary 脱节、跨块丢数字；启发式标记，不是判定。
+- `quality`：`{score, difficulty}`。任务设了 `min_quality` 且分数低于门槛，结果改判 `quality_below_min` 并进入补位队列。
+
+`--strict-semantic` 才把语义 fail 计入退出码；默认只写报告。
+
+## token 账本
+
+```bash
+node src/ledger.mjs --root . --out out-batch
+cat out-batch/ledger-summary.md
+```
+
+每次模型调用写一条 `ledger.jsonl`；报告给出本地 / 补位 / 全云端基线的 token 与费用对照。价格用 `policy.pricing` 或 `LW_CLOUD_PRICE_INPUT_PER_1M` / `LW_CLOUD_PRICE_OUTPUT_PER_1M` 配置，未配置时费用为 n/a。
+
+## B 侧执行器（默认 dry-run）
+
+```bash
+node src/cloud-executor.mjs --root . --tasks tasks.jsonl --out out-batch --dry-run --limit 3
+node src/cloud-executor.mjs --root . --tasks tasks.jsonl --out out-batch --execute --policy approvals/policy.json --allow-policy --egress-level L3 --budget-tokens 20000
+```
+
+三道门必须同时过：`cloud_allowed=true`、有效审批或 policy、预算上限；`stage=merge` 读 `merge_input_path`，不拿原任务重摘要全文。L0/L1 不含正文，执行器直接阻断；L2/L3 出境前做 leak scan。
+
+## 机检信号
+
+```bash
+node src/signal-audit.mjs draft.md --genre plan
+```
+
+- S-a：同一量在不同节给出两个值（跨节才报）。
+- S-c：方案/可行性/请示里出现“已/调查显示/据统计/提升至/达到 + 效果数据”。
+
+命中只作初筛，两条都可能被特殊文体豁免，最终以人工复核为准。
+
 ## 参考结果
+
 
 在一台 12GB 显存的 Windows 笔记本、Ollama 0.40.21 上：
 
@@ -282,6 +332,7 @@ cat out-semantic/semantic-report.md
 | 200 条混合压力集 | 200/200，541 秒，71.2 tok/s，模型切换 1 次，0 条补位 |
 | 25 条长度/限定词回归 | 25/25，110 秒、107.2 tok/s（0.5.0 实跑），0 条补位；`qualifier_risk` 3/25 |
 | 12 条语义抽检 | 12/12 完成；11/12 通过复合判定（本次覆盖 97%；另有 1 条覆盖率 83%、限定词齐全而通过） |
+| 0.6 单元/mock 测试 | 133/133，20 个测试文件（新增语义三态、质量分、账本、S-a/S-c、B 执行器、fencing、优雅停机） |
 | 3 条示例任务 | 3/3，约 14–31 秒（取决于是否冷启动） |
 
 > 口径提示：200 条压力集对应 0.2.0 时期的两段 rewrite 输入；25 条回归对应 0.2.1 的单主题输入。两套任务集不同，成功率与耗时不可直接横比。25 条回归在 2026-12-08 的多次实跑为 88–190 秒、`qualifier_risk` 2/25–5/25；差异来自模型热态、采样和合并重试（本次 `bs-002` 合并尝试 2 次、单条 43 秒），成功率稳定，耗时和风险标记不要当常量。
@@ -290,10 +341,15 @@ cat out-semantic/semantic-report.md
 
 ## 边界与已知限制
 
+- **自动补位默认关**。`--auto-fallback` 还需 policy `enabled:true`、有效审批与预算上限；没有这三样只会标记 `auto:false` 并写原因。
+- **多机锁仍是设计**。单机已加 fencing/drain；跨机租约、fencing 的强一致仍依赖文件系统，见 `docs/roadmap/supervisor-v1.md`。
+- **六类文体基线未实测**。八类中文体只有公文/方案与事迹报告有样本，未验前只写基线、不参与扣分。
 - **只适配 Ollama 原生 `/api/chat`**。走 `/v1/chat/completions` 会丢失 `num_ctx`。
 - **单机、单进程、单并发**。没有测试多用户并发、多卡和 Linux/macOS；参考环境是 Windows。
 - **可移植性靠校准**。token 比例、模板开销和超时下限来自本机实测；换模型或换机器后先跑 `calibrate`，否则预检会偏保守或偏激进。
 - **语义验收仍是启发式**。12 条抽检集能发现事实漏点和限定词漂移，但不是人工 gold set；摘要是否准确、翻译是否地道、改写是否保留原意，仍需要人工复核。
+- **25 条回归只证明传输与结构**。25/25 表示请求成功、JSON 可解析、字段齐全；语义结论是“未判定”（2026-12-12 五轮实验后仍无 gold set）。
+- **200 条数据停在 0.2.0**。0.5.x 的锁、熔断、egress 是否带来性能回归，尚未用整批重跑证明。
 - **两套基准不可直接横比**。200 条压力集使用 0.2.0 时期的两段 rewrite 输入，25 条回归使用 0.2.1 的单主题输入；成功率与耗时对应不同任务集。
 - **改写没有最低长度契约**。150 字是上限，不是必须写满；当前 20 条回归成品为 57–125 字，其中 18 条低于 100 字。
 - **限定词保真未清零**。25 条回归本次有 5 条被标记为风险（历史 2–5 条）：把“应”改成“一定”，或丢掉“不一定”。极端长度兜底可能牺牲限定词；该标记是启发式，不是语义验收。

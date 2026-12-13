@@ -1,6 +1,6 @@
 {
   "name": "local-worker",
-  "version": "0.5.4",
+  "version": "0.6.0",
   "description": "Run Ollama local models as batch workers: preflight, chunk, group, validate, resume, and hand long-tail failures to a cloud fallback.",
   "type": "module",
   "engines": {
@@ -21,8 +21,11 @@
     "calibrate": "node src/calibrate.mjs",
     "semantic": "node src/orchestrator.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic && node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic",
     "eval": "node src/eval.mjs --tasks benchmarks/semantic/tasks.jsonl --out out-semantic",
-    "check": "node --check src/contracts.mjs && node --check src/chunk.mjs && node --check src/worker.mjs && node --check src/orchestrator.mjs && node --check src/calibrate.mjs && node --check src/eval.mjs && node --check src/setup-batch.mjs && node --check src/circuit-breaker.mjs && node --check src/lock.mjs",
-    "test": "node test/contracts.test.mjs && node test/circuit-breaker.test.mjs && node test/lock.test.mjs && node test/breaker-worker.test.mjs && node test/lock-cli.test.mjs && node test/essay-stats.test.mjs && node test/chunk.test.mjs && node test/calibrate.test.mjs && node test/eval.test.mjs && node test/mock-ollama.test.mjs && node test/orchestrator.test.mjs && node test/embed.test.mjs"
+    "check": "node --check src/contracts.mjs && node --check src/chunk.mjs && node --check src/worker.mjs && node --check src/orchestrator.mjs && node --check src/calibrate.mjs && node --check src/eval.mjs && node --check src/setup-batch.mjs && node --check src/circuit-breaker.mjs && node --check src/lock.mjs && node --check src/quality.mjs && node --check src/semantic-audit.mjs && node --check src/ledger.mjs && node --check src/signal-audit.mjs && node --check src/approvals.mjs && node --check src/autofallback.mjs && node --check src/cloud-executor.mjs",
+    "test": "node test/contracts.test.mjs && node test/circuit-breaker.test.mjs && node test/lock.test.mjs && node test/lock-fencing.test.mjs && node test/breaker-worker.test.mjs && node test/lock-cli.test.mjs && node test/essay-stats.test.mjs && node test/chunk.test.mjs && node test/calibrate.test.mjs && node test/eval.test.mjs && node test/semantic-audit.test.mjs && node test/quality.test.mjs && node test/signal-audit.test.mjs && node test/ledger.test.mjs && node test/autofallback.test.mjs && node test/cloud-executor.test.mjs && node test/mock-ollama.test.mjs && node test/orchestrator.test.mjs && node test/graceful.test.mjs && node test/embed.test.mjs",
+    "signals": "node src/signal-audit.mjs",
+    "ledger": "node src/ledger.mjs",
+    "executor": "node src/cloud-executor.mjs --dry-run"
   },
   "license": "MIT"
 }
