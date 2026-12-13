@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertCloudAllowed, charCount, outputLimitFor, qualifierRisk, resolveEgressLevel, validateOutput, withQualifierRule } from "../src/contracts.mjs";
+import { assertCloudAllowed, charCount, outputLimitFor, qualifierRisk, relaxedLimitsFor, resolveEgressLevel, validateOutput, validateOutputRelaxed, withQualifierRule } from "../src/contracts.mjs";
 
 test("charCount 按码点而不是 UTF-16 单元计数", () => {
   assert.equal(charCount("中文"), 2);
@@ -188,4 +188,33 @@ test("secret 只能 L0，并记降级", () => {
 
 test("未知档位抛错", () => {
   assert.throws(() => resolveEgressLevel({ egress_level: "L9" }), TypeError);
+});
+
+test("放宽契约接受 summary 87 / points 169，但仍有上限", () => {
+  const task = { kind: "summary", required: ["summary", "points"] };
+  const out = { summary: "字".repeat(87), points: ["甲".repeat(169), "乙"] };
+  assert.equal(validateOutput(task, out).ok, false);
+  const relaxed = validateOutputRelaxed(task, out);
+  assert.equal(relaxed.ok, true);
+
+  const tooFar = validateOutputRelaxed(task, { summary: "字".repeat(91), points: ["甲", "乙"] });
+  assert.equal(tooFar.ok, false);
+  assert.equal(tooFar.errors[0].code, "too_long");
+
+  const badPoints = validateOutputRelaxed(task, { summary: "s", points: ["甲".repeat(181), "乙"] });
+  assert.equal(badPoints.ok, false);
+  assert.equal(badPoints.errors[0].code, "points_too_long");
+});
+
+test("放宽契约不放过 points 拼接", () => {
+  const task = { kind: "summary", required: ["summary", "points"] };
+  const r = validateOutputRelaxed(task, { summary: "s", points: ["a','b", "c"] });
+  assert.equal(r.ok, false);
+  assert.equal(r.errors[0].code, "points_concat");
+});
+
+test("relaxedLimitsFor 只抬高已有上限，不给 limits:null 造上限", () => {
+  assert.deepEqual(relaxedLimitsFor({ kind: "summary" }), { summary: 90 });
+  assert.deepEqual(relaxedLimitsFor({ kind: "rewrite" }), { text: 150 });
+  assert.equal(relaxedLimitsFor({ kind: "summary", limits: null }), null);
 });

@@ -9,12 +9,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, resolveEgressLevel, validateOutput, withQualifierRule } from "./contracts.mjs";
+import { CONTEXT_SAFETY, estTokens, modelCalibration, overheadFor, qualifierRisk, requiredFieldsFor, resolveEgressLevel, validateOutput, validateOutputRelaxed, withQualifierRule } from "./contracts.mjs";
 import { createBreaker, isCountableFailure } from "./circuit-breaker.mjs";
 import { acquire } from "./lock.mjs";
 import { appendLedger } from "./ledger.mjs";
 import { auditSemantic } from "./semantic-audit.mjs";
 import { pointsSummaryGap, rewriteFidelityRisk } from "./quality.mjs";
+import { DEFAULT_RELAX, canRelax, repairPlan } from "./repair.mjs";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 
@@ -40,11 +41,16 @@ function parseArgs(argv) {
     else if (a === "--breaker-threshold") out.breakerThreshold = Number(argv[++i]);
     else if (a === "--no-breaker") out.noBreaker = true;
     else if (a === "--egress-level") out.egressLevel = argv[++i];
+    else if (a === "--repair") out.repair = argv[++i];
+    else if (a === "--relax-summary") out.relaxSummary = Number(argv[++i]);
+    else if (a === "--relax-points") out.relaxPoints = Number(argv[++i]);
   }
   return out;
 }
 
 const args = parseArgs(process.argv.slice(2));
+const REPAIR = repairPlan(args.repair);
+const RELAX = { summary: args.relaxSummary || DEFAULT_RELAX.summary, points: args.relaxPoints || DEFAULT_RELAX.points };
 const ROOT = path.resolve(args.root);
 const TASKS_FILE = path.resolve(ROOT, args.tasks);
 const OUT_DIR = path.resolve(ROOT, args.out);
@@ -284,14 +290,26 @@ function buildResult(task, inputText, r, attempts) {
       throw err;
     }
     checkRequired(parsed, requiredFieldsFor(task), task.id);
-    assertOutput(task, parsed);
+    try { assertOutput(task, parsed); } catch (e) { e.meta = meta; throw e; }
     meta.qualifier_risk = qualifierRisk(inputText, outputText(parsed));
     return { output: parsed, meta };
   }
   const output = { text: content.trim() };
-  assertOutput(task, output);
+  try { assertOutput(task, output); } catch (e) { e.meta = meta; throw e; }
   meta.qualifier_risk = qualifierRisk(inputText, outputText(output));
   return { output, meta };
+}
+
+function acceptRelaxed(task, inputText, e) {
+  const check = validateOutputRelaxed(task, e.output, RELAX);
+  if (!check.ok) return null;
+  const meta = Object.assign({}, e.meta || {}, {
+    attempts: e.attempts || 1,
+    repair: "relax",
+    repair_detail: { summary: RELAX.summary, points: RELAX.points,
+      original: (e.details || []).map((x) => ({ field: x.field, code: x.code, chars: x.chars, maxChars: x.maxChars })) },
+  });
+  return { task, inputText, output: e.output, meta };
 }
 
 async function runChatTask(task) {
@@ -305,6 +323,8 @@ async function runChatTask(task) {
   let retry = null;
   let last;
   let hardFinal = false;
+  let relaxTried = false;
+  let lengthRetry = false;
   for (let attempt = 1; attempt <= 4; attempt++) {
     const emaKey = task.model + "|" + task.kind;
     const ema = taskEma.get(emaKey);
@@ -324,6 +344,7 @@ async function runChatTask(task) {
     try {
       const r = await chat(trial, inputText, info, timeoutMs);
       const { output, meta } = buildResult(trial, inputText, r, attempt);
+      if (lengthRetry) meta.repair = "reformat";
       meta.timeout_ms = timeoutMs;
       const core = Math.max(200, meta.time_ms - (meta.load_ms || 0));
       const prev = taskEma.get(emaKey);
@@ -333,12 +354,20 @@ async function runChatTask(task) {
       last = e;
       e.attempts = attempt;
       const tooLong = e.code === "output_invalid";
+      const lengthOnly = tooLong && canRelax(e.details || []);
       if (!tooLong) retry = null;
       const over = e.code === "empty_content" || e.code === "schema_invalid";
       const ceiling = Math.floor(ctx * CONTEXT_SAFETY) - promptEst - 64;
-      if (tooLong && attempt < 4) {
+      // 约束顺序：relax 在前就先放宽接受；reformat 在链里才重试；cloud 只影响终态归属。
+      if (lengthOnly && REPAIR.relax && !relaxTried && REPAIR.relaxBeforeReformat) {
+        const accepted = acceptRelaxed(task, inputText, e);
+        if (accepted) return accepted;
+        relaxTried = true;
+      }
+      if (tooLong && REPAIR.reformat && attempt < 4) {
         // 长度超限主要靠纠正指令；gpt-oss 的思考会吃掉预算，给足输出空间再重试。
         // 第 4 次是"长度硬兜底"：关闭限定词注入，先保证不超过上限；风险由报告标记。
+        lengthRetry = true;
         hardFinal = attempt === 3;
         retry = retryFor(task, e, hardFinal);
         budget = Math.max(budget, Math.min(1600, ceiling));
@@ -348,6 +377,11 @@ async function runChatTask(task) {
         budget = Math.min(Math.max(budget * 2, 1024), ceiling);
         if (think === false) think = "low";
         continue;
+      }
+      if (lengthOnly && REPAIR.relax && !relaxTried) {
+        const accepted = acceptRelaxed(task, inputText, e);
+        if (accepted) return accepted;
+        relaxTried = true;
       }
       if (!e.retryable || attempt === 3) break;
       await sleep(1200 * attempt);
@@ -492,7 +526,7 @@ async function main() {
   });
 
   const startedAt = new Date();
-  const summary = { started: startedAt.toISOString(), ok: 0, error: 0, skipped: 0, deferred: 0, tasks: selected.length, models: {}, bad_lines: badLines };
+  const summary = { started: startedAt.toISOString(), ok: 0, error: 0, skipped: 0, deferred: 0, repaired: 0, repair_policy: REPAIR.chain, tasks: selected.length, models: {}, bad_lines: badLines };
   const switchLog = [];
   const breakers = [];
   let currentModel = null;
@@ -614,6 +648,7 @@ async function main() {
       try {
         const r = await runChatTask(task);
         const meta = Object.assign({}, r.meta, { time_ms: Date.now() - t0 });
+        if (meta.repair) summary.repaired++;
         meta.semantic_audit = auditSemantic(task, { status: "ok", output: r.output });
         meta.audit_result = {
           rewrite_fidelity_risk: rewriteFidelityRisk(task, r.inputText || inputText, r.output),

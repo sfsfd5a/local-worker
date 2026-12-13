@@ -8,7 +8,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, resolveEgressLevel, validateOutput } from "./contracts.mjs";
+import { CHUNK_SAFETY, CONTEXT_SAFETY, estTokens, overheadFor, outputLimitFor, requiredFieldsFor, resolveEgressLevel, validateOutput, validateOutputRelaxed } from "./contracts.mjs";
 import { splitText } from "./chunk.mjs";
 import { acquire } from "./lock.mjs";
 import { auditSemantic, countSemantic } from "./semantic-audit.mjs";
@@ -47,6 +47,9 @@ function parse(argv) {
     else if (a === "--auto-max") o.autoMax = Number(argv[++i]);
     else if (a === "--policy") o.policyPath = argv[++i];
     else if (a === "--allow-policy") o.allowPolicy = true;
+    else if (a === "--repair") o.repair = argv[++i];
+    else if (a === "--relax-summary") o.relaxSummary = Number(argv[++i]);
+    else if (a === "--relax-points") o.relaxPoints = Number(argv[++i]);
   }
   return o;
 }
@@ -85,6 +88,9 @@ async function runWorker(tasksRel, outRel, label) {
   if (args.force) argv.push("--force");
   if (args.trustExisting) argv.push("--trust-existing");
   if (args.trustCloud) argv.push("--trust-provenance", "cloud");
+  if (args.repair) argv.push("--repair", String(args.repair));
+  if (args.relaxSummary) argv.push("--relax-summary", String(args.relaxSummary));
+  if (args.relaxPoints) argv.push("--relax-points", String(args.relaxPoints));
   process.argv = argv;
   const mod = await import("./worker.mjs?phase=" + encodeURIComponent(label + "-" + outRel + "-" + ROOT + "-" + Date.now() + "-" + Math.random()));
   await mod.main();
@@ -471,6 +477,14 @@ function batchExitCode(stats) {
 
 function verify(task, rec) {
   const m = Object.assign({}, rec.meta || {});
+  // worker 已按放宽契约接受的结果，复核必须用同一套上限，否则会被二次判死。
+  const relaxed = m.repair === "relax";
+  const relaxedOpts = relaxed && m.repair_detail
+    ? { summary: m.repair_detail.summary, points: m.repair_detail.points }
+    : undefined;
+  const checkOutput = (taskDef, output) => relaxed
+    ? validateOutputRelaxed(taskDef, output, relaxedOpts || {})
+    : validateOutput(taskDef, output);
   if (task.kind === "embed") {
     const v = rec.output && rec.output.vector;
     const expected = Number(task.dim || task.params?.dim || 0);
@@ -488,7 +502,7 @@ function verify(task, rec) {
     if (miss.length) {
       rec.status = "error"; rec.error = { code: "schema_invalid", message: "missing " + miss.join(",") };
     } else {
-      const check = validateOutput(task, o);
+      const check = checkOutput(task, o);
       if (!check.ok) {
         rec.status = "error";
         rec.error = { code: "output_invalid", message: check.errors.map((x) => x.message).join("；"), details: check.errors };
@@ -499,7 +513,7 @@ function verify(task, rec) {
     return rec;
   }
   const t = (rec.output && rec.output.text) || "";
-  const check = validateOutput(task, { text: t });
+  const check = checkOutput(task, { text: t });
   m.verified = t.length > 10 && check.ok;
   if (!m.verified) {
     rec.status = "error";
@@ -514,7 +528,7 @@ function verify(task, rec) {
 function summarize(rows) {
   const byKind = {};
   const errors = {};
-  let ok = 0, err = 0, deferred = 0, tok = 0, genMs = 0, qualifierRisk = 0;
+  let ok = 0, err = 0, deferred = 0, tok = 0, genMs = 0, qualifierRisk = 0, repaired = 0;
   for (const { task, rec } of rows) {
     byKind[task.kind] = byKind[task.kind] || { ok: 0, error: 0 };
     if (rec.status === "ok") {
@@ -522,6 +536,7 @@ function summarize(rows) {
       tok += (rec.meta && rec.meta.eval_tokens) || 0;
       genMs += (rec.meta && rec.meta.eval_ms) || 0;
       if (rec.meta && rec.meta.qualifier_risk && rec.meta.qualifier_risk.risk) qualifierRisk++;
+      if (rec.meta && rec.meta.repair) repaired++;
     } else if (rec.status === "deferred") {
       deferred++;
       byKind[task.kind].deferred = (byKind[task.kind].deferred || 0) + 1;
@@ -533,6 +548,8 @@ function summarize(rows) {
   }
   return { total: rows.length, ok, error: err, deferred, byKind, errors, eval_tokens: tok,
     qualifier_risk: qualifierRisk,
+    repaired,
+    repair_policy: args.repair || "reformat",
     avg_tok_per_s: genMs ? Number((tok / (genMs / 1000)).toFixed(1)) : null };
 }
 
@@ -554,6 +571,7 @@ function renderReport(stats, rows, spot, normal, chunks, merges, elapsedMs, fall
   L.push("| 平均生成速度 | " + (stats.avg_tok_per_s || "?") + " tok/s |");
   L.push("| 切块长文 | " + merges.length + " |");
   L.push("| 限定词风险标记 | " + stats.qualifier_risk + " 条 |");
+  L.push("| 契约修复接受 | " + (stats.repaired || 0) + " 条（策略 " + (stats.repair_policy || "reformat") + "） |");
   L.push("");
   L.push("## 分类");
   L.push("");

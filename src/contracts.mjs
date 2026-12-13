@@ -94,7 +94,7 @@ export const POINTS_MAX_CHARS = 80;
 
 // points 不是普通字符串字段：数组长度、每项独立性和是否被拼接，
 // 都必须单独校验，否则"一个字符串装 5 条要点"仍会被判合法。
-export function validatePoints(output) {
+export function validatePoints(output, maxChars = POINTS_MAX_CHARS) {
   const points = output ? output.points : undefined;
   const errors = [];
   if (!Array.isArray(points)) {
@@ -116,9 +116,9 @@ export function validatePoints(output) {
       continue;
     }
     const chars = charCount(text);
-    if (chars > POINTS_MAX_CHARS) {
-      errors.push({ field: "points", code: "points_too_long", chars, maxChars: POINTS_MAX_CHARS,
-        message: "points[" + i + "] " + chars + " 字，超过 " + POINTS_MAX_CHARS + " 字" });
+    if (chars > maxChars) {
+      errors.push({ field: "points", code: "points_too_long", chars, maxChars,
+        message: "points[" + i + "] " + chars + " 字，超过 " + maxChars + " 字" });
     }
     if (text.includes("','") || text.includes("\n") || text.includes('summary":"') || text.includes('{"')) {
       errors.push({ field: "points", code: "points_concat",
@@ -128,8 +128,9 @@ export function validatePoints(output) {
   return errors;
 }
 
-export function validateOutput(task, output) {
-  const limits = outputLimitFor(task);
+export function validateOutput(task, output, opts = {}) {
+  const limits = Object.prototype.hasOwnProperty.call(opts, "limits") ? opts.limits : outputLimitFor(task);
+  const pointsMax = opts.pointsMax || POINTS_MAX_CHARS;
   const errors = [];
   if (limits) for (const [field, maxChars] of Object.entries(limits)) {
     const value = output ? output[field] : undefined;
@@ -145,10 +146,28 @@ export function validateOutput(task, output) {
   }
   if (task && task.kind === "summary" &&
       (requiredFieldsFor(task).includes("points") || (output && "points" in output))) {
-    errors.push(...validatePoints(output));
+    errors.push(...validatePoints(output, pointsMax));
   }
+
   return { ok: errors.length === 0, errors };
 }
+
+// 放宽契约只抬高已有上限，不新增字段；用于“先放宽、再重排、最后云端”中的第一档。
+export function relaxedLimitsFor(task, { summary = 90 } = {}) {
+  const limits = outputLimitFor(task);
+  if (!limits) return null;
+  const out = { ...limits };
+  if (typeof out.summary === "number") out.summary = Math.max(out.summary, summary);
+  return out;
+}
+
+export function validateOutputRelaxed(task, output, { summary = 90, points = 180 } = {}) {
+  return validateOutput(task, output, {
+    limits: relaxedLimitsFor(task, { summary }),
+    pointsMax: points,
+  });
+}
+
 
 // 限定词保真：压缩时最容易被"优化"掉的是概率、条件与适用范围。
 // 这里的检测只做报告标记，不直接判失败；是否重试由编排层决定。

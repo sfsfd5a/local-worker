@@ -243,3 +243,12 @@ test("deferred 不计入 stats.error，单独计数", () => {
   assert.equal(s.errors.timeout, 1);
   assert.equal(s.errors.breaker_open, undefined);
 });
+
+test("放宽接受的结果不会被 orchestrator 二次判死", () => {
+  const task = { id: "r", kind: "summary", format: "json", limits: { summary: 60 }, required: ["summary", "points"] };
+  const output = { summary: "字".repeat(87), points: ["甲".repeat(169), "乙"] };
+  const rec = { status: "ok", output, meta: { repair: "relax", repair_detail: { summary: 90, points: 180 } } };
+  const out = verify(task, rec);
+  assert.equal(out.status, "ok");
+  assert.equal(out.meta.verified, true);
+});
